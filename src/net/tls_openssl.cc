@@ -118,6 +118,21 @@ int tls_version_to_openssl(tls::tls_version version) {
     __builtin_unreachable();
 }
 
+static std::optional<tls::tls_version> tls_version_from_openssl(int version) {
+    switch (version) {
+    case TLS1_VERSION:
+        return tls::tls_version::tlsv1_0;
+    case TLS1_1_VERSION:
+        return tls::tls_version::tlsv1_1;
+    case TLS1_2_VERSION:
+        return tls::tls_version::tlsv1_2;
+    case TLS1_3_VERSION:
+        return tls::tls_version::tlsv1_3;
+    default:
+        return std::nullopt;
+    }
+}
+
 class openssl_error_category : public std::error_category {
 public:
     constexpr openssl_error_category() noexcept : std::error_category{} {}
@@ -1208,6 +1223,7 @@ public:
                             || _creds->get_client_auth() != client_auth::NONE) {
                             verify();
                         }
+                        record_handshake(_type, tls_version_from_openssl(SSL_version(_ssl.get())));
                         return wait_for_output();
                     }
                 } catch(...) {
