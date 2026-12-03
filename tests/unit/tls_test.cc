@@ -22,12 +22,14 @@
 
 #include <ranges>
 #include <iostream>
+#include <utility>
 
 #include <seastar/core/do_with.hh>
 #include <seastar/core/sstring.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/loop.hh>
 #include <seastar/core/memory.hh>
+#include <seastar/core/metrics_api.hh>
 #include <seastar/core/sharded.hh>
 #include <seastar/core/thread.hh>
 #include <seastar/core/gate.hh>
@@ -2101,6 +2103,90 @@ SEASTAR_TEST_CASE(test_tls_cipher_suite_and_protocol_version, *enable_if_with_ne
     auto c = co_await tls::connect(certs, co_await google_address(), tls::tls_options{ .server_name = google_name });
     BOOST_CHECK_EQUAL(co_await tls::get_cipher_suite(c), "TLS_AES_256_GCM_SHA384");
     BOOST_CHECK_EQUAL(co_await tls::get_protocol_version(c), "TLS1.3");
+}
+
+SEASTAR_TEST_CASE(test_tls_handshake_metrics) {
+    auto handshake_count = [](std::string_view version) {
+        const auto& family = metrics::impl::get_value_map().at("tls_handshakes_total");
+        for (const auto& [id, sample] : family) {
+            if (id.labels().at("tls_version").value() == version) {
+                return sample->get_function()().i();
+            }
+        }
+        throw std::runtime_error("TLS version series missing");
+    };
+    // The series must exist on every shard before any TLS sockets are created.
+    co_await smp::invoke_on_all([handshake_count] {
+        BOOST_CHECK_NO_THROW(handshake_count("SSL3.0"));
+        BOOST_CHECK_NO_THROW(handshake_count("TLS1.2"));
+    });
+
+    tls::credentials_builder server_builder;
+    co_await server_builder.set_x509_key_file(certfile("test.crt"), certfile("test.key"), tls::x509_crt_format::PEM);
+    server_builder.set_dh_level();
+    auto server_creds = server_builder.build_server_credentials();
+
+    tls::credentials_builder client_builder;
+    co_await client_builder.set_x509_trust_file(certfile("catest.pem"), tls::x509_crt_format::PEM);
+    co_await client_builder.set_x509_key_file(certfile("test.crt"), certfile("test.key"), tls::x509_crt_format::PEM);
+
+    std::vector<lw_shared_ptr<loopback_buffer>> loopback_buffers;
+    auto abort_loopback = defer([&loopback_buffers] () noexcept {
+        for (auto& buffer : loopback_buffers) {
+            buffer->abort();
+        }
+    });
+    auto connect = [&client_builder, &loopback_buffers](shared_ptr<tls::server_credentials> creds)
+            -> future<std::pair<connected_socket, connected_socket>> {
+        auto server_tx = ::make_lw_shared<loopback_buffer>(nullptr, loopback_buffer::type::SERVER_TX);
+        auto client_tx = ::make_lw_shared<loopback_buffer>(nullptr, loopback_buffer::type::CLIENT_TX);
+        loopback_buffers.push_back(server_tx);
+        loopback_buffers.push_back(client_tx);
+        auto server = co_await tls::wrap_server(std::move(creds),
+            connected_socket(std::make_unique<loopback_connected_socket_impl>(server_tx, client_tx)));
+        auto client = co_await tls::wrap_client(client_builder.build_certificate_credentials(),
+            connected_socket(std::make_unique<loopback_connected_socket_impl>(client_tx, server_tx)),
+            tls::tls_options{.server_name = "test.scylladb.org"});
+        co_return {std::move(server), std::move(client)};
+    };
+
+    for (auto [version, expected] : {std::pair{tls::tls_version::tlsv1_2, "TLS1.2"},
+                                     std::pair{tls::tls_version::tlsv1_3, "TLS1.3"}}) {
+        client_builder.set_priority_string("NORMAL:-VERS-TLS-ALL:+VERS-" + sstring(expected));
+        client_builder.set_minimum_tls_version(version);
+        client_builder.set_maximum_tls_version(version);
+
+        auto [server, client] = co_await connect(server_creds);
+        const auto before = handshake_count(expected);
+
+        // Complete both sides of the handshake without transferring application data.
+        auto [server_version, client_version] =
+            co_await when_all_succeed(tls::get_protocol_version(server), tls::get_protocol_version(client));
+        BOOST_CHECK_EQUAL(server_version, expected);
+        BOOST_CHECK_EQUAL(client_version, expected);
+        BOOST_CHECK_EQUAL(handshake_count(expected), before + 1);
+
+        if (using_gnutls() && version == tls::tls_version::tlsv1_2) {
+            co_await tls::force_rehandshake(server);
+            BOOST_CHECK_EQUAL(handshake_count(expected), before + 1);
+        }
+    }
+
+    // Even a certificate trusted by the TLS backend may be rejected by the server.
+    co_await server_builder.set_x509_trust_file(certfile("catest.pem"), tls::x509_crt_format::PEM);
+    server_builder.set_client_auth(tls::client_auth::REQUIRE);
+    auto rejecting_creds = server_builder.build_server_credentials();
+    rejecting_creds->set_dn_verification_callback([](tls::session_type, sstring, sstring) {
+        throw tls::verification_error("client rejected by DN verification");
+    });
+
+    auto [server, client] = co_await connect(std::move(rejecting_creds));
+    const auto before = handshake_count("TLS1.3");
+    auto [server_result, client_result] =
+        co_await when_all(tls::get_protocol_version(server), tls::get_protocol_version(client));
+    client_result.ignore_ready_future();
+    BOOST_CHECK_THROW(server_result.get(), tls::verification_error);
+    BOOST_CHECK_EQUAL(handshake_count("TLS1.3"), before);
 }
 
 SEASTAR_TEST_CASE(test_cipher_suite_and_protocol_version_for_non_tls_connection, *enable_if_with_networking()) {

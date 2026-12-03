@@ -33,6 +33,7 @@
 #include <seastar/net/tls.hh>
 
 namespace seastar::net { class connected_socket_impl; }
+namespace seastar::metrics { class metric_groups; }
 namespace seastar::tls {
     class session_impl;
     class credentials_impl;
@@ -40,6 +41,8 @@ namespace seastar::tls {
 }
 
 namespace seastar::internal::crypto {
+
+void register_tls_metrics(metrics::metric_groups&);
 
 /// \brief Abstract interface for a TLS backend.
 ///

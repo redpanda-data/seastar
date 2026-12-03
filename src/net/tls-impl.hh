@@ -192,6 +192,13 @@ public:
     virtual future<sstring> get_cipher_suite() = 0;
     virtual future<sstring> get_protocol_version() = 0;
     virtual future<> force_rehandshake() = 0;
+
+protected:
+    // Count the server session once its handshake output has been flushed.
+    future<> record_server_handshake(future<> output, std::string_view version);
+
+private:
+    bool _server_handshake_recorded = false;
 };
 
 /// Shared-ownership wrapper for session_impl.

@@ -1208,6 +1208,9 @@ public:
                             || _creds->get_client_auth() != client_auth::NONE) {
                             verify();
                         }
+                        if (_type == session_type::SERVER) {
+                            return record_server_handshake(wait_for_output(), protocol_version());
+                        }
                         return wait_for_output();
                     }
                 } catch(...) {
@@ -1684,17 +1687,7 @@ public:
     }
 
     future<sstring> get_protocol_version() override {
-        return state_checked_access([this] {
-            int ver = SSL_version(_ssl.get());
-            switch (ver) {
-                case TLS1_3_VERSION: return sstring{"TLS1.3"};
-                case TLS1_2_VERSION: return sstring{"TLS1.2"};
-                case TLS1_1_VERSION: return sstring{"TLS1.1"};
-                case TLS1_VERSION:   return sstring{"TLS1.0"};
-                case SSL3_VERSION:   return sstring{"SSL3.0"};
-                default: return sstring{SSL_get_version(_ssl.get())};
-            }
-        });
+        return state_checked_access([this] { return sstring(protocol_version()); });
     }
 
     future<bool> is_resumed() override {
@@ -1734,6 +1727,17 @@ public:
     }
 
 private:
+    const char* protocol_version() const noexcept {
+        switch (SSL_version(_ssl.get())) {
+            case TLS1_3_VERSION: return "TLS1.3";
+            case TLS1_2_VERSION: return "TLS1.2";
+            case TLS1_1_VERSION: return "TLS1.1";
+            case TLS1_VERSION:   return "TLS1.0";
+            case SSL3_VERSION:   return "SSL3.0";
+            default: return SSL_get_version(_ssl.get());
+        }
+    }
+
     // Some SSL operations return success while leaving stale errors on the
     // queue (e.g. from internal BIO write failures that OpenSSL absorbed).
     // Drain them so they don't poison the next operation on this shard.

@@ -702,6 +702,10 @@ public:
             }
             _connected = true;
             // make sure we reset output_pending
+            if (_type == type::SERVER) {
+                const auto* version = protocol_version();
+                return record_server_handshake(wait_for_output(), version ? version : "other");
+            }
             return wait_for_output();
         } catch (...) {
             auto ep = std::current_exception();
@@ -1371,12 +1375,14 @@ public:
     }
 
     future<sstring> get_protocol_version() override {
-        return state_checked_access([this]() {
-            return sstring(gnutls_protocol_get_name(gnutls_protocol_get_version(*this)));
-        });
+        return state_checked_access([this] { return sstring(protocol_version()); });
     }
 
 private:
+
+    const char* protocol_version() const noexcept {
+        return gnutls_protocol_get_name(gnutls_protocol_get_version(*this));
+    }
 
     using x509_ctr_ptr = std::unique_ptr<gnutls_x509_crt_int, void (*)(gnutls_x509_crt_t)>;
 

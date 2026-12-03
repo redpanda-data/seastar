@@ -19,8 +19,14 @@
  * Copyright 2015 Cloudius Systems
  */
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <string_view>
+#include <vector>
 #include <sys/stat.h>
 
 #include <boost/range/adaptor/map.hpp>
@@ -29,6 +35,7 @@
 #include <seastar/core/file.hh>
 #include <seastar/core/fsnotify.hh>
 #include <seastar/core/loop.hh>
+#include <seastar/core/metrics.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/thread.hh>
 #include <seastar/core/timer.hh>
@@ -762,6 +769,44 @@ future<connected_socket> tls::wrap_client(shared_ptr<certificate_credentials> cr
         session_type::CLIENT, std::move(cred), net::get_impl::get(std::move(s)), options));
     connected_socket sock(std::make_unique<tls_connected_socket_impl>(std::move(sess)));
     return make_ready_future<connected_socket>(std::move(sock));
+}
+
+namespace {
+
+constexpr std::array<std::string_view, 6> handshake_versions = {
+    "SSL3.0", "TLS1.0", "TLS1.1", "TLS1.2", "TLS1.3", "other",
+};
+
+constinit thread_local std::array<uint64_t, handshake_versions.size()> handshake_counts{};
+
+}
+
+void internal::crypto::register_tls_metrics(metrics::metric_groups& groups) {
+    handshake_counts.fill(0);
+    const auto version_label = metrics::label("tls_version");
+    std::vector<metrics::metric_definition> definitions;
+    definitions.reserve(handshake_versions.size());
+    for (size_t i = 0; i < handshake_versions.size(); ++i) {
+        definitions.emplace_back(metrics::make_counter(
+            "handshakes_total", handshake_counts[i],
+            metrics::description("Successful server-side handshakes by negotiated protocol version, counted once per connection, including resumed sessions"),
+            {version_label(handshake_versions[i])}).aggregate({metrics::shard_label}));
+    }
+    groups.add_group("tls", definitions);
+}
+
+future<> tls::session_impl::record_server_handshake(future<> output, std::string_view version) {
+    if (_server_handshake_recorded) {
+        return output;
+    }
+    _server_handshake_recorded = true;
+
+    const auto other = handshake_versions.end() - 1;
+    const auto matching = std::find(handshake_versions.begin(), other, version);
+    const auto bucket = matching - handshake_versions.begin();
+    return output.then([bucket] {
+        ++handshake_counts[bucket];
+    });
 }
 
 future<connected_socket> tls::wrap_server(shared_ptr<server_credentials> cred, connected_socket&& s) {

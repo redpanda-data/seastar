@@ -2730,6 +2730,8 @@ void reactor::register_metrics() {
 
     namespace sm = seastar::metrics;
 
+    internal::crypto::register_tls_metrics(_metric_groups);
+
     auto io_fallback_counter = [this](const sstring& reason_str, internal::thread_pool_submit_reason r) {
         static auto reason_label = sm::label("reason");
         thread_pool* aio_pool = _backend->aio_thread_pool();
