@@ -518,6 +518,21 @@ private:
 
 namespace tls {
 
+static std::optional<tls_version> tls_version_from_gnutls(gnutls_protocol_t version) {
+    switch (version) {
+    case GNUTLS_TLS1_0:
+        return tls_version::tlsv1_0;
+    case GNUTLS_TLS1_1:
+        return tls_version::tlsv1_1;
+    case GNUTLS_TLS1_2:
+        return tls_version::tlsv1_2;
+    case GNUTLS_TLS1_3:
+        return tls_version::tlsv1_3;
+    default:
+        return std::nullopt;
+    }
+}
+
 /**
  * Session wraps gnutls session, and is the
  * actual conduit for an TLS/SSL data flow.
@@ -700,6 +715,8 @@ public:
             if (_type == type::CLIENT || _creds->get_client_auth() != client_auth::NONE) {
                 verify();
             }
+            record_handshake(_type == type::CLIENT ? session_type::CLIENT : session_type::SERVER,
+                             tls_version_from_gnutls(gnutls_protocol_get_version(*this)));
             _connected = true;
             // make sure we reset output_pending
             return wait_for_output();

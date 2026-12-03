@@ -19,8 +19,11 @@
  * Copyright 2015 Cloudius Systems
  */
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
+#include <utility>
 #include <sys/stat.h>
 
 #include <boost/range/adaptor/map.hpp>
@@ -29,6 +32,7 @@
 #include <seastar/core/file.hh>
 #include <seastar/core/fsnotify.hh>
 #include <seastar/core/loop.hh>
+#include <seastar/core/metrics.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/thread.hh>
 #include <seastar/core/timer.hh>
@@ -37,6 +41,7 @@
 
 #include "../core/crypto.hh"
 #include "tls-impl.hh"
+#include "tls_metrics.hh"
 
 namespace seastar {
 
@@ -465,6 +470,96 @@ std::string_view tls::format_as(tls_version v) {
         case tls_version::tlsv1_3: return "TLSv1.3";
         default: return "UNKNOWN";
     }
+}
+
+namespace {
+
+constexpr std::array all_session_types = {
+    tls::session_type::CLIENT,
+    tls::session_type::SERVER,
+};
+constexpr std::array all_tls_versions = {
+    tls::tls_version::tlsv1_0,
+    tls::tls_version::tlsv1_1,
+    tls::tls_version::tlsv1_2,
+    tls::tls_version::tlsv1_3,
+};
+
+constexpr size_t session_type_slots = all_session_types.size();
+// One slot per tls_version, plus one for versions outside it (e.g. SSLv3).
+constexpr size_t other_tls_version_slot = all_tls_versions.size();
+constexpr size_t tls_version_slots = other_tls_version_slot + 1;
+
+// The index of v in values.
+template <const auto& values, auto v>
+constexpr size_t index_in() {
+    constexpr auto it = std::ranges::find(values, v);
+    static_assert(it != values.end(), "add the new value to its all_* list");
+    return it - values.begin();
+}
+
+constexpr size_t session_type_slot(tls::session_type type) {
+    using enum tls::session_type;
+    switch (type) {
+    case CLIENT: return index_in<all_session_types, CLIENT>();
+    case SERVER: return index_in<all_session_types, SERVER>();
+    }
+    __builtin_unreachable();
+}
+
+constexpr std::string_view role_name(tls::session_type type) {
+    using enum tls::session_type;
+    switch (type) {
+    case CLIENT: return "client";
+    case SERVER: return "server";
+    }
+    __builtin_unreachable();
+}
+
+constexpr size_t tls_version_slot(tls::tls_version version) {
+    using enum tls::tls_version;
+    switch (version) {
+    case tlsv1_0: return index_in<all_tls_versions, tlsv1_0>();
+    case tlsv1_1: return index_in<all_tls_versions, tlsv1_1>();
+    case tlsv1_2: return index_in<all_tls_versions, tlsv1_2>();
+    case tlsv1_3: return index_in<all_tls_versions, tlsv1_3>();
+    }
+    __builtin_unreachable();
+}
+
+// Per-shard count of sessions, by our role and the negotiated protocol
+// version. See session_impl::record_handshake().
+thread_local std::array<std::array<uint64_t, tls_version_slots>, session_type_slots> tls_handshakes{};
+
+} // anonymous namespace
+
+void tls::session_impl::record_handshake(session_type type, std::optional<tls_version> version) noexcept {
+    if (std::exchange(_handshake_recorded, true)) {
+        return;
+    }
+    ++tls_handshakes[session_type_slot(type)][version.transform(tls_version_slot).value_or(other_tls_version_slot)];
+}
+
+void internal::register_tls_metrics(metrics::metric_groups& mg) {
+    namespace sm = seastar::metrics;
+    static const auto role_label = sm::label("role");
+    static const auto version_label = sm::label("version");
+
+    std::vector<sm::metric_definition> defs;
+    for (auto type : all_session_types) {
+        auto& counts = tls_handshakes[session_type_slot(type)];
+        auto add = [&] (size_t slot, std::string_view version) {
+            defs.emplace_back(sm::make_counter("handshakes", counts[slot],
+                    sm::description("Number of TLS sessions that completed a handshake, by our role in the "
+                                    "session and the negotiated protocol version"),
+                    {role_label(role_name(type)), version_label(version)}).set_skip_when_empty());
+        };
+        for (auto version : all_tls_versions) {
+            add(tls_version_slot(version), tls::format_as(version));
+        }
+        add(other_tls_version_slot, "other");
+    }
+    mg.add_group("tls", std::move(defs));
 }
 
 using namespace std::chrono_literals;

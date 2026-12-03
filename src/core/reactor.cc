@@ -176,6 +176,7 @@
 #include <seastar/util/internal/build_id.hh>
 #include <seastar/core/reactor_config.hh>
 #include "core/crypto.hh"
+#include "net/tls_metrics.hh"
 #include "core/reactor_backend.hh"
 #include "core/syscall_result.hh"
 #include "core/thread_pool.hh"
@@ -2826,6 +2827,8 @@ void reactor::register_metrics() {
                         "Counts the number of buffered bytes that were read ahead of time and were discarded because they were not needed, wasting disk bandwidth."
                         " Indicates over-eager read ahead configuration.")),
     });
+
+    internal::register_tls_metrics(_metric_groups);
 }
 
 void reactor::task_queue::do_dump() const {
