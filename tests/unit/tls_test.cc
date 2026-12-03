@@ -36,6 +36,7 @@
 #include <seastar/core/when_all.hh>
 #include <seastar/core/with_timeout.hh>
 #include <seastar/core/sleep.hh>
+#include <seastar/core/metrics_api.hh>
 #include <seastar/util/later.hh>
 #include <seastar/util/std-compat.hh>
 #include <seastar/util/process.hh>
@@ -2766,4 +2767,93 @@ SEASTAR_THREAD_TEST_CASE(test_handshake_error_without_alert_is_not_from_peer) {
     require_contains(err, "Failed to establish SSL handshake");
     require_contains(err, "Received HTTP request on HTTPS server");
     require_not_contains(err, "Received TLS alert from peer");
+}
+
+// Returns this shard's tls_handshakes counter for the given role and version.
+static uint64_t tls_handshakes(std::string_view role, std::string_view version) {
+    const auto& values = seastar::metrics::impl::get_value_map();
+    auto family = values.find("tls_handshakes");
+    BOOST_REQUIRE(family != values.end());
+    for (const auto& [id, reg] : family->second) {
+        const auto& labels = id.labels();
+        auto r = labels.find("role");
+        auto v = labels.find("version");
+        if (r != labels.end() && r->second.value() == role && v != labels.end() && v->second.value() == version) {
+            return reg->get_function()().ui();
+        }
+    }
+    BOOST_FAIL(fmt::format("no tls_handshakes metric with role={} version={}", role, version));
+    return 0;
+}
+
+// Each session is counted once in tls_handshakes, under our role and the
+// negotiated protocol version. A forced re-handshake is not counted again.
+SEASTAR_THREAD_TEST_CASE(test_tls_handshake_version_metrics) {
+    struct version_case {
+        tls::tls_version version;
+        const char* priority;
+    };
+    for (auto [version, priority] : {
+            version_case{tls::tls_version::tlsv1_2, "NORMAL:-VERS-TLS-ALL:+VERS-TLS1.2"},
+            version_case{tls::tls_version::tlsv1_3, "NORMAL:-VERS-TLS-ALL:+VERS-TLS1.3"},
+        }) {
+        auto label = tls::format_as(version);
+        BOOST_TEST_MESSAGE(fmt::format("Testing {}", label));
+
+        tls::credentials_builder b;
+        b.set_x509_key_file(certfile("test.crt"), certfile("test.key"), tls::x509_crt_format::PEM).get();
+        b.set_x509_trust_file(certfile("catest.pem"), tls::x509_crt_format::PEM).get();
+        // Pin the version: GnuTLS uses the priority string, OpenSSL min/max versions.
+        b.set_priority_string(priority);
+        b.set_minimum_tls_version(version);
+        b.set_maximum_tls_version(version);
+        auto creds = b.build_certificate_credentials();
+        auto serv = b.build_server_credentials();
+
+        auto client_before = tls_handshakes("client", label);
+        auto server_before = tls_handshakes("server", label);
+
+        auto b1 = ::make_lw_shared<loopback_buffer>(nullptr, loopback_buffer::type::SERVER_TX);
+        auto b2 = ::make_lw_shared<loopback_buffer>(nullptr, loopback_buffer::type::CLIENT_TX);
+        auto server = tls::wrap_server(serv, connected_socket(std::make_unique<loopback_connected_socket_impl>(b1, b2))).get();
+        auto client = tls::wrap_client(creds, connected_socket(std::make_unique<loopback_connected_socket_impl>(b2, b1))).get();
+
+        auto cin = client.input();
+        auto cout = output_stream<char>(client.output().detach(), 1024);
+        auto sin = server.input();
+        auto sout = output_stream<char>(server.output().detach(), 1024);
+
+        auto exchange = [](output_stream<char>& out, input_stream<char>& in) {
+            out.write(message).get();
+            auto fin = in.read();
+            out.flush().get();
+            fin.get();
+        };
+
+        // No session counted before the handshake is done.
+        BOOST_REQUIRE_EQUAL(tls_handshakes("client", label), client_before);
+        BOOST_REQUIRE_EQUAL(tls_handshakes("server", label), server_before);
+
+        exchange(cout, sin);
+        exchange(sout, cin);
+
+        BOOST_REQUIRE_EQUAL(tls_handshakes("client", label), client_before + 1);
+        BOOST_REQUIRE_EQUAL(tls_handshakes("server", label), server_before + 1);
+
+        if (version == tls::tls_version::tlsv1_3) {
+            // A TLS 1.3 key update. Both backends run the handshake code
+            // again afterwards, which must not count the session again.
+            tls::force_rehandshake(server).get();
+            exchange(sout, cin);
+            exchange(cout, sin);
+
+            BOOST_REQUIRE_EQUAL(tls_handshakes("client", label), client_before + 1);
+            BOOST_REQUIRE_EQUAL(tls_handshakes("server", label), server_before + 1);
+        }
+
+        cout.close().get();
+        cin.close().get();
+        sout.close().get();
+        sin.close().get();
+    }
 }
