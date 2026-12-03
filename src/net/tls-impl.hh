@@ -192,6 +192,19 @@ public:
     virtual future<sstring> get_cipher_suite() = 0;
     virtual future<sstring> get_protocol_version() = 0;
     virtual future<> force_rehandshake() = 0;
+protected:
+    /// Counts the session in the per-shard TLS metrics under our role and
+    /// its negotiated protocol version (std::nullopt for versions outside
+    /// tls_version).
+    ///
+    /// Backends call this whenever the TLS library reports a handshake as
+    /// complete, which can be before its final flight has been sent. The
+    /// version is agreed by then. Only the first call per session is
+    /// counted, so renegotiations and forced re-handshakes don't inflate
+    /// the counts.
+    void record_handshake(session_type type, std::optional<tls_version> version) noexcept;
+private:
+    bool _handshake_recorded = false;
 };
 
 /// Shared-ownership wrapper for session_impl.
