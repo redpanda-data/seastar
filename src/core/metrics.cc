@@ -359,10 +359,13 @@ metric_groups_impl::~metric_groups_impl() {
 
 internalized_labels_ref impl::internalize_labels(labels_type labels) {
     auto it = _internalized_labels.find(labels);
-    if (it == _internalized_labels.end()) {
-        it = _internalized_labels.emplace(labels).first;
+    if (it != _internalized_labels.end()) {
+        return (*it)->shared_from_this();
     }
-    return it->labels_ref();
+    auto interned = make_lw_shared<interned_labels>(std::move(labels));
+    interned->_self = _internalized_labels.emplace(interned.get()).first;
+    interned->_set = &_internalized_labels;
+    return interned;
 }
 
 metric_groups_impl& metric_groups_impl::add_metric(group_name_type name, const metric_definition& md)  {
@@ -511,13 +514,10 @@ escaped_string shard() {
     return escaped_string{to_sstring(this_shard_id())};
 }
 
-void impl::gc_internalized_labels() {
-    for (auto it = _internalized_labels.begin(); it != _internalized_labels.end();) {
-        if (!it->has_users()) {
-            it = _internalized_labels.erase(it);
-        } else {
-            ++it;
-        }
+impl::~impl() {
+    // Metrics, snapshots and replicas in other impls can outlive this one.
+    for (auto* labels : _internalized_labels) {
+        labels->_set = nullptr;
     }
 }
 
@@ -613,8 +613,6 @@ void impl::update_metrics_if_needed() {
         _current_metrics.resize(i);
         _metadata = mt_ref;
         _dirty = false;
-
-        gc_internalized_labels();
     }
 }
 
@@ -709,7 +707,7 @@ future<metric_relabeling_result> impl::set_relabel_configs(const std::vector<rel
                 */
                 seastar_logger.error("Metrics: After relabeling, registering metrics twice for metrics : {}", family.first);
                 auto id = get_unique_id();
-                auto new_labels = *ilb;
+                auto new_labels = ilb->labels();
                 new_labels["err"] = id;
                 ilb = internalize_labels(new_labels);
                 conflicts.metrics_relabeled_due_to_collision++;
