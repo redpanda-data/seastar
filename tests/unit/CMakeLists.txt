@@ -599,7 +599,8 @@ seastar_add_test (shared_token_bucket
   SOURCES shared_token_bucket_test.cc)
 
 seastar_add_test (prometheus_text
-  SOURCES prometheus_text_test.cc)
+  SOURCES prometheus_text_test.cc
+  LIBRARIES protobuf::libprotobuf)
 
 seastar_add_test (prometheus_http
   SOURCES

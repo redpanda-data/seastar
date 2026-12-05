@@ -403,6 +403,10 @@ public:
         return _instances.find(l);
     }
 
+    const_iterator upper_bound(const labels_type& l) const {
+        return _instances.upper_bound(l);
+    }
+
     iterator begin() {
         return _instances.begin();
     }
