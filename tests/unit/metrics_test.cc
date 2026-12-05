@@ -28,6 +28,7 @@
 #include <seastar/core/scheduling.hh>
 #include <seastar/core/sleep.hh>
 #include <seastar/core/sharded.hh>
+#include <seastar/core/memory.hh>
 #include <seastar/core/do_with.hh>
 #include <seastar/core/io_queue.hh>
 #include <seastar/core/loop.hh>
@@ -412,4 +413,68 @@ SEASTAR_THREAD_TEST_CASE(test_estimated_histogram) {
     for (size_t i = 33; i < 64; i++) {
         BOOST_CHECK_EQUAL(mh.buckets[i].count, 33 + i);
     }
+}
+
+SEASTAR_THREAD_TEST_CASE(test_label_sets_released_without_scrapes) {
+    // Interned label sets used to be freed only when a scrape rebuilt the
+    // metadata snapshot; prometheus no longer builds one.
+    namespace sm = seastar::metrics;
+    auto churn = [] (int base) {
+        for (int i = 0; i < 20000; ++i) {
+            sm::metric_groups g;
+            g.add_group("label_release", {sm::make_counter("series", [] { return 1; }, sm::description("d"),
+                {sm::label("unique")(base + i), sm::label("other")("x")})});
+        }
+    };
+    churn(0);
+    const auto before = seastar::memory::stats().allocated_memory();
+    churn(1000000);
+    const auto after = seastar::memory::stats().allocated_memory();
+    // A leaked label set is a few hundred bytes, so 20000 of them would be
+    // several MB.
+    BOOST_REQUIRE_LT(int64_t(after) - int64_t(before), 1 << 20);
+}
+
+SEASTAR_THREAD_TEST_CASE(test_label_sets_released_with_relabeling) {
+    // Each relabel rule interns a label set of its own.
+    namespace sm = seastar::metrics;
+    std::vector<sm::relabel_config> rl(2);
+    for (auto i : {0, 1}) {
+        rl[i].source_labels = {"unique"};
+        rl[i].expr = "(.*)";
+        rl[i].replacement = "$1";
+        rl[i].target_label = i == 0 ? "copy_a" : "copy_b";
+        rl[i].action = sm::relabel_config::relabel_action::replace;
+    }
+    sm::set_relabel_configs(rl).get();
+    auto churn = [] (int base) {
+        for (int i = 0; i < 20000; ++i) {
+            sm::metric_groups g;
+            g.add_group("label_release_relabel", {sm::make_counter("series", [] { return 1; }, sm::description("d"),
+                {sm::label("unique")(base + i), sm::label("other")("x")})});
+        }
+    };
+    churn(0);
+    const auto before = seastar::memory::stats().allocated_memory();
+    churn(1000000);
+    const auto after = seastar::memory::stats().allocated_memory();
+    sm::set_relabel_configs({}).get();
+    BOOST_REQUIRE_LT(int64_t(after) - int64_t(before), 1 << 20);
+}
+
+SEASTAR_THREAD_TEST_CASE(test_label_set_outlives_its_impl) {
+    namespace sm = seastar::metrics;
+    namespace mi = seastar::metrics::impl;
+    constexpr int handle = 1234;
+    mi::internalized_labels_ref kept;
+    {
+        sm::metric_groups g(handle);
+        g.add_group("outlives_impl", {sm::make_counter("series", [] { return 1; }, sm::description("d"),
+            {sm::label("l")("v")})});
+        kept = mi::get_value_map(handle).at("outlives_impl_series").begin()->first.labels_ref();
+    }
+    mi::get_metric_implementations().erase(handle);
+    BOOST_REQUIRE_EQUAL(kept->labels().at("l").value(), "v");
+    // Must not touch the destroyed impl's set.
+    kept = nullptr;
 }
