@@ -42,11 +42,15 @@ auto irange(size_t upper_bound) {
 void remove_existing_metrics() {
     const auto& map = seastar::metrics::impl::get_value_map();
 
+    // Unregistering erases from the map, so collect the ids first.
+    std::vector<seastar::metrics::impl::metric_id> ids;
     for (auto& family : map) {
-        auto name = family.first;
         for (auto& series: family.second) {
-            seastar::metrics::impl::unregister_metric(series.second->get_id());
+            ids.push_back(series.second->get_id());
         }
+    }
+    for (auto& id : ids) {
+        seastar::metrics::impl::unregister_metric(id);
     }
 
     assert(seastar::metrics::impl::get_value_map().size() == 0);
@@ -112,7 +116,8 @@ struct metrics_perf_fixture {
     seastar::future<size_t> run_metrics_bench(
         size_t group_count, size_t families_per_group, size_t series_per_family, data_type type,
         bool enable_aggregation = false, bool use_protobuf = false,
-        family_filter_t family_filter = [](std::string_view) { return true; }) {
+        family_filter_t family_filter = [](std::string_view) { return true; },
+        bool churn = false) {
         using namespace seastar;
         using namespace seastar::metrics;
 
@@ -185,7 +190,13 @@ struct metrics_perf_fixture {
         constexpr int iterations = 100;
 
         perf_tests::start_measuring_time();
-        for ([[maybe_unused]] auto _: irange(iterations)) {
+        for (auto i : irange(iterations)) {
+            if (churn) {
+                // One series registered and one removed between scrapes,
+                // like a partition moving.
+                metric_groups churned;
+                churned.add_group("churn", {make_counter("series", [] { return 1; }, description("churn"), {label("i")(i)})});
+            }
             output_stream<char> out{counting_data_sink{}};
             co_await access{}.write_body(config,
                 write_body_args{
@@ -285,6 +296,15 @@ PERF_TEST_CN(metrics_perf_fixture, test_name_filter_many_no_match) {
     }
     auto filter = make_family_filter(std::move(filters));
     co_return co_await run_metrics_bench(1, 1000, 10, data_type::COUNTER, false, false, filter);
+}
+
+PERF_TEST_CN(metrics_perf_fixture, test_large_registry) {
+    co_return co_await run_metrics_bench(1, 60, 1250, data_type::COUNTER);
+}
+
+PERF_TEST_CN(metrics_perf_fixture, test_large_registry_churn) {
+    co_return co_await run_metrics_bench(1, 60, 1250, data_type::COUNTER, false, false,
+        [](std::string_view) { return true; }, true);
 }
 
 }

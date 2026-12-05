@@ -25,8 +25,25 @@
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/sharded.hh>
 #include <boost/functional/hash.hpp>
+// abseil LTS 20220623 and earlier include <ciso646> from
+// absl/base/options.h. libstdc++ 16 warns on that header for C++20 and later,
+// and seastar builds with -Werror.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-W#warnings"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcpp"
+#endif
+#include <absl/container/btree_map.h>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 #include <deque>
+#include <set>
 
 /*!
  * \file metrics_api.hh
@@ -39,7 +56,60 @@ namespace seastar {
 namespace metrics {
 namespace impl {
 
-using internalized_labels_ref = lw_shared_ptr<const labels_type>;
+class interned_labels;
+
+struct interned_labels_less {
+    using is_transparent = void;
+    bool operator()(const interned_labels* lhs, const interned_labels* rhs) const noexcept;
+    bool operator()(const interned_labels* lhs, const labels_type& rhs) const noexcept;
+    bool operator()(const labels_type& lhs, const interned_labels* rhs) const noexcept;
+};
+
+// Does not own its entries: each removes itself when its last reference
+// goes away.
+using internalized_set = std::set<interned_labels*, interned_labels_less>;
+
+/*!
+ * \brief A label set shared by every metric that has it
+ *
+ * An impl keeps one interned_labels per distinct label set. It is
+ * dropped from the impl's set when the last reference to it goes away, so
+ * no one has to release or collect label sets.
+ */
+class interned_labels : public enable_lw_shared_from_this<interned_labels> {
+    labels_type _labels;
+    // Unset if the set goes away first, or if these labels were never
+    // interned (scollectd builds its ids that way).
+    internalized_set* _set = nullptr;
+    internalized_set::iterator _self;
+
+    friend class impl;
+public:
+    explicit interned_labels(labels_type labels) : _labels(std::move(labels)) {}
+    interned_labels(const interned_labels&) = delete;
+    interned_labels& operator=(const interned_labels&) = delete;
+    ~interned_labels() {
+        if (_set) {
+            _set->erase(_self);
+        }
+    }
+
+    const labels_type& labels() const noexcept {
+        return _labels;
+    }
+};
+
+inline bool interned_labels_less::operator()(const interned_labels* lhs, const interned_labels* rhs) const noexcept {
+    return lhs->labels() < rhs->labels();
+}
+inline bool interned_labels_less::operator()(const interned_labels* lhs, const labels_type& rhs) const noexcept {
+    return lhs->labels() < rhs;
+}
+inline bool interned_labels_less::operator()(const labels_type& lhs, const interned_labels* rhs) const noexcept {
+    return lhs < rhs->labels();
+}
+
+using internalized_labels_ref = lw_shared_ptr<const interned_labels>;
 
 
 int default_handle();
@@ -122,13 +192,13 @@ public:
         _group = name;
     }
     const instance_id_type & instance_id() const {
-        return _labels->at(shard_label.name());
+        return _labels->labels().at(shard_label.name());
     }
     const metric_name_type & name() const {
         return _name;
     }
     const labels_type& labels() const {
-        return *_labels;
+        return _labels->labels();
     }
     internalized_labels_ref internalized_labels() const {
         return _labels;
@@ -201,9 +271,6 @@ struct metric_info {
 class internalized_holder {
     internalized_labels_ref _labels;
 public:
-    explicit internalized_holder(labels_type labels) : _labels(make_lw_shared<labels_type>(std::move(labels))) {
-    }
-
     explicit internalized_holder(internalized_labels_ref labels) : _labels(std::move(labels)) {
     }
 
@@ -212,12 +279,7 @@ public:
     }
 
     const labels_type& labels() const {
-        return *_labels;
-    }
-
-    size_t has_users() const {
-        // Getting the count wrong isn't a correctness issue but will just make internalization worse
-        return _labels.use_count() > 1;
+        return _labels->labels();
     }
 };
 
@@ -276,7 +338,9 @@ public:
 };
 
 using register_ref = shared_ptr<registered_metric>;
-using metric_instances = std::map<internalized_holder, register_ref, std::less<>>;
+// A btree keeps the series of a family contiguous, so a scrape walking the
+// live registry is about as fast as walking a flat copy of it.
+using metric_instances = absl::btree_map<internalized_holder, register_ref, std::less<>>;
 using metrics_registration = std::vector<register_ref>;
 
 class metric_groups_impl : public metric_groups_def {
@@ -303,6 +367,9 @@ public:
 
     metric_family() = default;
     metric_family(const metric_family&) = default;
+    metric_family(metric_family&&) noexcept = default;
+    metric_family& operator=(const metric_family&) = default;
+    metric_family& operator=(metric_family&&) noexcept = default;
     metric_family(const metric_instances& instances) : _instances(instances) {
     }
     metric_family(const metric_instances& instances, const metric_family_info& info) : _instances(instances), _info(info) {
@@ -336,6 +403,10 @@ public:
         return _instances.find(l);
     }
 
+    const_iterator upper_bound(const labels_type& l) const {
+        return _instances.upper_bound(l);
+    }
+
     iterator begin() {
         return _instances.begin();
     }
@@ -352,7 +423,7 @@ public:
         return _instances.empty();
     }
 
-    iterator erase(const_iterator position) {
+    iterator erase(iterator position) {
         return _instances.erase(position);
     }
 
@@ -366,7 +437,7 @@ public:
 
 };
 
-using value_map = std::map<sstring, metric_family>;
+using value_map = absl::btree_map<sstring, metric_family>;
 
 /*!
  * \brief Subset of the per series metadata that is shared via get_values to other shards.
@@ -451,8 +522,6 @@ struct config {
     sstring hostname;
 };
 
-using internalized_set = std::set<internalized_holder, std::less<>>;
-
 class impl {
     value_map _value_map;
     config _config;
@@ -465,6 +534,11 @@ class impl {
     internalized_set _internalized_labels;
     std::unordered_multimap<seastar::sstring, int> _metric_families_to_replicate;
 public:
+    impl() = default;
+    impl(const impl&) = delete;
+    impl& operator=(const impl&) = delete;
+    ~impl();
+
     value_map& get_value_map() {
         return _value_map;
     }
@@ -532,7 +606,6 @@ public:
             std::unordered_multimap<seastar::sstring, int> metric_families_to_replicate);
 
 private:
-    void gc_internalized_labels();
     bool apply_relabeling(const relabel_config& rc, metric_info& info);
     void replicate_metric_family(const seastar::sstring& name,
                                  int destination_handle) const;

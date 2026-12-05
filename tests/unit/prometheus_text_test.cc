@@ -29,7 +29,16 @@
 
 #include "core/prometheus-impl.hh"
 #include "memory-data-sink.hh"
+#include "proto/metrics2.pb.h"
 
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
+#include <seastar/core/smp.hh>
+#include <seastar/util/later.hh>
+
+#include <deque>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string_view>
 
@@ -51,11 +60,15 @@ namespace {
 [[maybe_unused]] void remove_existing_metrics() {
     const auto& map = seastar::metrics::impl::get_value_map();
 
+    // Unregistering erases from the map, so collect the ids first.
+    std::vector<seastar::metrics::impl::metric_id> ids;
     for (auto& family : map) {
-        auto name = family.first;
         for (auto& series: family.second) {
-            seastar::metrics::impl::unregister_metric(series.second->get_id());
+            ids.push_back(series.second->get_id());
         }
+    }
+    for (auto& id : ids) {
+        seastar::metrics::impl::unregister_metric(id);
     }
 
     assert(seastar::metrics::impl::get_value_map().size() == 0);
@@ -99,6 +112,13 @@ auto make_historgam() {
 }
 
 struct prometheus_test_fixture {
+    static seastar::future<std::string> scrape(sp::details::write_body_args args, prometheus::config config = {}) {
+        std::stringstream ss;
+        output_stream<char> out{data_sink{std::make_unique<testing::memory_data_sink_impl>(ss, 4096)}};
+        co_await prometheus::details::test_access{}.write_body(std::move(config), std::move(args), std::move(out));
+        co_return ss.str();
+    }
+
     static constexpr uint64_t histo_min = 1, histo_max = 1000000;
     using histo_type = sm::internal::approximate_exponential_histogram<histo_min, histo_max, 1>;
     const int histo_buckets = histo_type{}.find_bucket_index(-1) + 1;
@@ -846,3 +866,252 @@ SEASTAR_TEST_CASE(test_family_filter_mixed_prefixed_and_unprefixed) {
     );
 }
 
+
+namespace {
+
+thread_local std::optional<sm::metric_groups> shard_metrics;
+
+void register_multi_shard_metrics() {
+    remove_existing_metrics();
+    shard_metrics.emplace();
+    const unsigned s = this_shard_id();
+    if (s > 1) {
+        return;
+    }
+    sm::label k("k");
+    std::vector<sm::metric_definition> defs;
+    defs.emplace_back(sm::make_counter("a", [s] { return s * 10; }, sm::description("a desc"), {k(0)}));
+    if (s == 1) {
+        defs.emplace_back(sm::make_gauge("b", [] { return 1; }, sm::description("b on 1"), {k(0)}));
+    }
+    defs.emplace_back(sm::make_counter("c", [s] { return s + 1; }, sm::description("c desc"), {k(0)}).aggregate({sm::shard_label}));
+    defs.emplace_back(sm::make_counter("d", [s] { return s; }, sm::description(fmt::format("d{}", s)), {k(s)}));
+    shard_metrics->add_group("ms", defs);
+}
+
+}
+
+SEASTAR_TEST_CASE(test_multi_shard_families) {
+    if (this_smp_shard_count() < 2) {
+        co_return;
+    }
+    co_await smp::invoke_on_all([] { register_multi_shard_metrics(); });
+
+    auto all = co_await prometheus_test_fixture::scrape({
+        .filter = always_true,
+        .family_filter = [](std::string_view) { return true; },
+        .use_protobuf_format = false,
+        .show_help = true,
+        .enable_aggregation = true,
+    });
+    // Families merge across shards in name order; a family only on shard 1
+    // still gets its header; aggregation sums across shards.
+    BOOST_REQUIRE_EQUAL(all,
+        R"(# HELP seastar_ms_a a desc)" "\n"
+        R"(# TYPE seastar_ms_a counter)" "\n"
+        R"(seastar_ms_a{k="0",shard="0"} 0)" "\n"
+        R"(seastar_ms_a{k="0",shard="1"} 10)" "\n"
+        R"(# HELP seastar_ms_b b on 1)" "\n"
+        R"(# TYPE seastar_ms_b gauge)" "\n"
+        R"(seastar_ms_b{k="0",shard="1"} 1.000000)" "\n"
+        R"(# HELP seastar_ms_c c desc)" "\n"
+        R"(# TYPE seastar_ms_c counter)" "\n"
+        R"(seastar_ms_c{k="0"} 3)" "\n"
+        R"(# HELP seastar_ms_d d0)" "\n"
+        R"(# TYPE seastar_ms_d counter)" "\n"
+        R"(seastar_ms_d{k="0",shard="0"} 0)" "\n"
+        R"(seastar_ms_d{k="1",shard="1"} 1)" "\n");
+
+    auto filtered = co_await prometheus_test_fixture::scrape({
+        .filter = [](const mi::labels_type& l) { return l.at("k").value() == "1"; },
+        .family_filter = [](std::string_view) { return true; },
+        .use_protobuf_format = false,
+        .show_help = true,
+        .enable_aggregation = true,
+    });
+    // The header comes from the lowest shard holding the family, even when
+    // none of that shard's series pass the filter.
+    BOOST_REQUIRE_EQUAL(filtered,
+        R"(# HELP seastar_ms_d d0)" "\n"
+        R"(# TYPE seastar_ms_d counter)" "\n"
+        R"(seastar_ms_d{k="1",shard="1"} 1)" "\n");
+
+    co_await smp::invoke_on_all([] { shard_metrics.reset(); });
+}
+
+SEASTAR_TEST_CASE(test_split_family_order_is_stable) {
+    // A family spanning several batches on every shard is written a batch
+    // from each shard at a time; the order must not depend on timing.
+    co_await smp::invoke_on_all([] {
+        shard_metrics.emplace();
+        for (int i = 0; i < 6000; ++i) {
+            shard_metrics->add_group("split", {sm::make_counter("big", [i] { return i; }, sm::description("big family"),
+                {sm::label("i")(i), sm::label("padding")("a label value long enough to fill batches quickly")})});
+        }
+    });
+    auto scrape = [] {
+        return prometheus_test_fixture::scrape({
+            .filter = always_true,
+            .family_filter = [](std::string_view) { return true; },
+            .use_protobuf_format = false,
+            .show_help = true,
+            .enable_aggregation = true,
+        });
+    };
+    auto first = co_await scrape();
+    auto second = co_await scrape();
+    co_await smp::invoke_on_all([] { shard_metrics.reset(); });
+    BOOST_REQUIRE_GT(first.size(), 4u * 128 * 1024);
+    BOOST_REQUIRE(first == second);
+    BOOST_REQUIRE_EQUAL(std::ranges::count(first, '\n'), 2 + 6000 * this_smp_shard_count());
+}
+
+namespace {
+
+// More series than one batch holds, so families get split across batches.
+constexpr int churn_stable_families = 5;
+constexpr int churn_stable_series = 1700;
+
+struct churn_state {
+    std::optional<sm::metric_groups> stable;
+    std::deque<sm::metric_groups> churned;
+    bool stop = false;
+    std::optional<future<>> done;
+};
+
+thread_local churn_state churn;
+
+future<> churn_loop() {
+    uint64_t k = 0;
+    while (!churn.stop) {
+        auto& g = churn.churned.emplace_back();
+        // A family that comes and goes, and series added in the middle of a
+        // family that stays.
+        g.add_group("churn", {
+            sm::make_counter(fmt::format("new_{}", k % 37), [] { return 1; }, sm::description("new"), {sm::label("k")(k)}),
+            sm::make_counter("stable_02", [] { return 1; }, sm::description("stable"), {sm::label("churned")(k)}),
+        });
+        if (churn.churned.size() > 50) {
+            churn.churned.pop_front();
+        }
+        ++k;
+        co_await seastar::yield();
+    }
+}
+
+void start_churn() {
+    remove_existing_metrics();
+    churn.stable.emplace();
+    std::vector<sm::metric_definition> defs;
+    for (int f = 0; f < churn_stable_families; ++f) {
+        for (int i = 0; i < churn_stable_series; ++i) {
+            defs.emplace_back(sm::make_counter(fmt::format("stable_{:02}", f), [i] { return i; },
+                sm::description("stable"), {sm::label("i")(i)}));
+        }
+    }
+    churn.stable->add_group("churn", defs);
+    churn.stop = false;
+    churn.done = churn_loop();
+}
+
+future<> stop_churn() {
+    churn.stop = true;
+    co_await std::move(*churn.done);
+    churn.done.reset();
+    churn.churned.clear();
+    churn.stable.reset();
+}
+
+void check_churn_text(const std::string& out) {
+    std::set<std::string_view> lines;
+    std::set<std::string_view> families;
+    std::string_view current;
+    std::map<std::string_view, size_t> stable_series;
+    std::string_view rest = out;
+    while (!rest.empty()) {
+        auto end = rest.find('\n');
+        BOOST_REQUIRE(end != std::string_view::npos);
+        auto line = rest.substr(0, end);
+        rest.remove_prefix(end + 1);
+        if (line.starts_with("# HELP ")) {
+            continue;
+        }
+        if (line.starts_with("# TYPE ")) {
+            auto name = line.substr(7, line.find(' ', 7) - 7);
+            BOOST_REQUIRE_MESSAGE(families.insert(name).second, fmt::format("family {} written twice", name));
+            current = name;
+            continue;
+        }
+        auto name = line.substr(0, line.find('{'));
+        BOOST_REQUIRE_MESSAGE(name == current, fmt::format("series {} outside of its family", line));
+        BOOST_REQUIRE_MESSAGE(lines.insert(line).second, fmt::format("series {} written twice", line));
+        if (line.find("{i=\"") != std::string_view::npos) {
+            ++stable_series[name];
+        }
+    }
+    BOOST_REQUIRE_EQUAL(stable_series.size(), size_t(churn_stable_families));
+    for (auto& [name, count] : stable_series) {
+        BOOST_REQUIRE_EQUAL(count, size_t(churn_stable_series) * this_smp_shard_count());
+    }
+}
+
+void check_churn_protobuf(const std::string& out) {
+    google::protobuf::io::ArrayInputStream raw(out.data(), out.size());
+    google::protobuf::io::CodedInputStream in(&raw);
+    std::set<std::string> families;
+    size_t stable = 0;
+    uint32_t size;
+    while (in.ReadVarint32(&size)) {
+        auto limit = in.PushLimit(size);
+        io::prometheus::client::MetricFamily mf;
+        BOOST_REQUIRE(mf.ParseFromCodedStream(&in));
+        BOOST_REQUIRE(in.ConsumedEntireMessage());
+        in.PopLimit(limit);
+        BOOST_REQUIRE_MESSAGE(families.insert(mf.name()).second, fmt::format("family {} written twice", mf.name()));
+        std::set<std::string> series;
+        for (auto& m : mf.metric()) {
+            std::string key;
+            for (auto& l : m.label()) {
+                key += l.name() + "=" + l.value() + ",";
+                if (l.name() == "i") {
+                    ++stable;
+                }
+            }
+            BOOST_REQUIRE_MESSAGE(series.insert(key).second, fmt::format("series {} {} written twice", mf.name(), key));
+        }
+    }
+    BOOST_REQUIRE_EQUAL(stable, size_t(churn_stable_families) * churn_stable_series * this_smp_shard_count());
+}
+
+}
+
+SEASTAR_TEST_CASE(test_scrape_during_registry_churn) {
+    co_await smp::invoke_on_all([] { start_churn(); });
+    // The churn loops must stop even when a check fails, or they go on
+    // registering metrics under the next tests.
+    std::exception_ptr failure;
+    try {
+        for (int i = 0; i < 3; ++i) {
+            for (bool protobuf : {false, true}) {
+                auto out = co_await prometheus_test_fixture::scrape({
+                    .filter = always_true,
+                    .family_filter = [](std::string_view) { return true; },
+                    .use_protobuf_format = protobuf,
+                    .show_help = true,
+                    .enable_aggregation = true,
+                });
+                if (protobuf) {
+                    check_churn_protobuf(out);
+                } else {
+                    check_churn_text(out);
+                }
+            }
+        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await smp::invoke_on_all([] { return stop_churn(); });
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}

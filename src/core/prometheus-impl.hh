@@ -106,12 +106,12 @@ namespace seastar::prometheus {
 class metric_aggregate_by_labels {
     using labels_type = metrics::impl::labels_type;
 
+public:
     struct labels_value {
         labels_type labels;
         metrics::impl::metric_value m;
     };
 
-public:
     using label_list_type = std::vector<std::string>;
     using map_type = chunked_hash_map<label_key, labels_value>;
     const label_list_type& _labels_to_aggregate_by;
@@ -130,16 +130,22 @@ public:
      *
      */
     void add(const seastar::metrics::impl::metric_value& m, const labels_type& input_labels) noexcept {
-        scratch_key.construct(input_labels, _labels_to_aggregate_by);
-        auto i = _values.find(scratch_key);
-        if (i == _values.end()) {
+        add_to(_values, _labels_to_aggregate_by, scratch_key, m, input_labels);
+    }
+
+    /// add() for a map owned by the caller; \p scratch is reused between calls.
+    static void add_to(map_type& values, const label_list_type& labels_to_aggregate_by, label_key& scratch,
+            const seastar::metrics::impl::metric_value& m, const labels_type& input_labels) noexcept {
+        scratch.construct(input_labels, labels_to_aggregate_by);
+        auto i = values.find(scratch);
+        if (i == values.end()) {
             labels_type labels;
             for (auto& l : input_labels) {
-                if (!internal::is_aggregated(_labels_to_aggregate_by, l.first)) {
+                if (!internal::is_aggregated(labels_to_aggregate_by, l.first)) {
                     labels.insert(l);
                 }
             }
-            _values.emplace(scratch_key, labels_value{std::move(labels), m});
+            values.emplace(scratch, labels_value{std::move(labels), m});
         } else {
             i->second.m += m;
         }

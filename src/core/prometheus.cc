@@ -39,8 +39,12 @@
 #include <boost/range/algorithm_ext/erase.hpp>
 #include <boost/algorithm/string.hpp>
 #include <boost/range/algorithm.hpp>
-#include <boost/range/combine.hpp>
+#include <seastar/core/coroutine.hh>
 #include <seastar/core/thread.hh>
+#include <seastar/core/preempt.hh>
+#include <seastar/core/sharded.hh>
+#include <seastar/coroutine/maybe_yield.hh>
+#include <seastar/coroutine/parallel_for_each.hh>
 #include <seastar/core/loop.hh>
 #include <seastar/util/assert.hh>
 #include <ranges>
@@ -159,7 +163,7 @@ public:
         return *this;
     }
 
-    fmt_buf& append(std::string_view str) {
+    [[gnu::always_inline]] fmt_buf& append(std::string_view str) {
         if (str.size() <= remaining()) [[likely]] {
             std::copy(str.begin(), str.end(), _current);
             _current += str.size();
@@ -173,7 +177,7 @@ public:
         return append(str);
     }
 
-    void append_slowpath(std::string_view sv) {
+    [[gnu::noinline]] void append_slowpath(std::string_view sv) {
         // This is taken very infrequently, as we (a) size the buffer generously
         // to start and (b) keep using the same buffer for the entire request
         // but flush it every metric, so so once it grows larger (if it needs
@@ -226,36 +230,24 @@ public:
 }
 
 using buf_t = fmt_buf;
-/**
- * Taken from an answer in stackoverflow:
- * http://stackoverflow.com/questions/2340730/are-there-c-equivalents-for-the-protocol-buffers-delimited-i-o-functions-in-ja
- */
-static bool write_delimited_to(const google::protobuf::MessageLite& message,
-        google::protobuf::io::ZeroCopyOutputStream* rawOutput) {
-    google::protobuf::io::CodedOutputStream output(rawOutput);
 
-#if GOOGLE_PROTOBUF_VERSION >= 3004000
-    const size_t size = message.ByteSizeLong();
-    output.WriteVarint64(size);
-#else
-    const int size = message.ByteSize();
-    output.WriteVarint32(size);
-#endif
+// A label of an aggregated series, pointing into a batch's strings; the
+// value is already escaped.
+struct flat_label {
+    std::string_view first;
+    std::string_view second;
+};
 
-    uint8_t* buffer = output.GetDirectBufferForNBytesAndAdvance(size);
-    if (buffer != nullptr) {
-        message.SerializeWithCachedSizesToArray(buffer);
+template <typename Value>
+static inline std::string_view label_value(const Value& v) {
+    if constexpr (std::is_convertible_v<const Value&, std::string_view>) {
+        return v;
     } else {
-        message.SerializeWithCachedSizes(&output);
-        if (output.HadError()) {
-            return false;
-        }
+        return v.value();
     }
-
-    return true;
 }
 
-static pm::Metric* add_label(pm::Metric* mt, const metrics::impl::labels_type & id, const config& ctx) {
+static pm::Metric* add_label(pm::Metric* mt, const auto& id, const config& ctx) {
     mt->mutable_label()->Reserve(id.size() + 1);
     if (ctx.label) {
         auto label = mt->add_label();
@@ -265,7 +257,7 @@ static pm::Metric* add_label(pm::Metric* mt, const metrics::impl::labels_type & 
     for (auto && [name, value] : id) {
         auto label = mt->add_label();
         label->set_name(std::string(name));
-        label->set_value(std::string(value.value()));
+        label->set_value(std::string(label_value(value)));
     }
     return mt;
 }
@@ -336,7 +328,7 @@ static void fill_native_type_histogram(const metrics::histogram& h, ::io::promet
 }
 
 static void fill_metric(pm::MetricFamily& mf, const metrics::impl::metric_value& c,
-        const metrics::impl::labels_type & id, const config& ctx) {
+        const auto& id, const config& ctx) {
     switch (c.type()) {
     case scollectd::data_type::GAUGE:
         add_label(mf.add_metric(), id, ctx)->mutable_gauge()->set_value(c.d());
@@ -385,6 +377,10 @@ static inline bool is_internal(const sstring& name) {
     return false;
 }
 
+static inline bool is_internal(std::string_view name) {
+    return name.size() >= 2 && name[0] == '_' && name[1] == '_';
+}
+
 [[gnu::always_inline]]
 static inline void write_label(buf_t& s, std::string_view key, std::string_view value) {
     s << key << "=\"";
@@ -395,7 +391,7 @@ static inline void write_label(buf_t& s, std::string_view key, std::string_view 
 struct no_label {};
 
 template <typename Extra = no_label>
-static void write_name_and_labels(buf_t& buf, std::string_view name, auto suffix, const labels_type& labels, const config& ctx, Extra extra = {}) {
+static void write_name_and_labels(buf_t& buf, std::string_view name, auto suffix, const auto& labels, const config& ctx, Extra extra = {}) {
 
     // extra label can be injected in by the caller, unfortunately prometheus
     // requires labels to be sorted by name, so we have to jump through some
@@ -418,7 +414,7 @@ static void write_name_and_labels(buf_t& buf, std::string_view name, auto suffix
             }
         }
         if (!is_internal(l.first)) [[likely]] {
-            write_label(buf, label_name, l.second.value());
+            write_label(buf, label_name, label_value(l.second));
         }
     }
 
@@ -435,399 +431,8 @@ static void write_name_and_labels(buf_t& buf, std::string_view name, auto suffix
     buf.append("} ");
 }
 
-/*!
- * \brief iterator for metric family
- *
- * In prometheus, a single shard collecct all the data from the other
- * shards and report it.
- *
- * Each shard returns a value_copy struct that has a vector of vector values (a vector per metric family)
- * and a vector of metadata (and insdie it a vector of metric metadata)
- *
- * The metrics are sorted by the metric family name.
- *
- * In prometheus, all the metrics that belongs to the same metric family are reported together.
- *
- * For efficiency the results from the metrics layer are kept in a vector.
- *
- * So we have a vector of shards of a vector of metric families of a vector of values.
- *
- * To produce the result, we use the metric_family_iterator that is created by metric_family_range.
- *
- * When iterating over the metrics we use two helper structure.
- *
- * 1. A map between metric family name and the total number of values (combine on all shards) and
- *    pointer to the metric family metadata.
- * 2. A vector of positions to the current metric family for each shard.
- *
- * The metric_family_range returns a metric_family_iterator that goes over all the families.
- *
- * The iterator returns a metric_family object, that can report the metric_family name, the size (how many
- * metrics in total belongs to the metric family) and a a foreach_metric method.
- *
- * The foreach_metric method can be used to perform an action on each of the metric that belongs to
- * that metric family
- *
- * Iterating over the metrics is done:
- * - go over each of the shard and each of the entry in the position vector:
- *   - if the current family (the metric family that we get from the shard and position) has the current name:
- *     - iterate over each of the metrics belong to that metric family:
- *
- * for example, if m is a metric_family_range
- *
- * for (auto&& i : m) {
- *   std::cout << i.name() << std::endl;
- *   i.foreach_metric([](const mi::metric_value& value, const mi::metric_info& value_info) {
- *     std::cout << value_info.id.labels().size() <<std::cout;
- *   });
- * }
- *
- * Will print all the metric family names followed by the number of labels each metric has.
- */
-class metric_family_iterator;
-
-class metric_family_range;
-
-class metrics_families_per_shard {
-    using metrics_family_per_shard_data_container = std::vector<foreign_ptr<mi::values_reference>>;
-    metrics_family_per_shard_data_container _data;
-    using comp_function = std::function<bool(const sstring&, const mi::metric_family_metadata&)>;
-    /*!
-     * \brief find the last item in a range of metric family based on a comparator function
-     *
-     */
-    metric_family_iterator find_bound(const sstring& family_name, comp_function comp) const;
-
-public:
-
-    using const_iterator = metrics_family_per_shard_data_container::const_iterator;
-    using iterator = metrics_family_per_shard_data_container::iterator;
-    using reference = metrics_family_per_shard_data_container::reference;
-    using const_reference = metrics_family_per_shard_data_container::const_reference;
-
-    /*!
-     * \brief find the first item following a metric family range.
-     * metric family are sorted, this will return the first item that is outside
-     * of the range
-     */
-    metric_family_iterator upper_bound(const sstring& family_name) const;
-
-    /*!
-     * \brief find the first item in a range of metric family.
-     * metric family are sorted, the first item, is the first to match the
-     * criteria.
-     */
-    metric_family_iterator lower_bound(const sstring& family_name) const;
-
-    /**
-     * \defgroup Variables Global variables
-     */
-
-    /*
-     * @defgroup Vector properties
-     * The following methods making metrics_families_per_shard act as
-     * a vector of foreign_ptr<mi::values_reference>
-     * @{
-     *
-     *
-     */
-    iterator begin() {
-        return _data.begin();
-    }
-
-    iterator end() {
-        return _data.end();
-    }
-
-    const_iterator begin() const {
-        return _data.begin();
-    }
-
-    const_iterator end() const {
-        return _data.end();
-    }
-
-    void resize(size_t new_size) {
-        _data.resize(new_size);
-    }
-
-    reference& operator[](size_t n) {
-        return _data[n];
-    }
-
-    const_reference& operator[](size_t n) const {
-        return _data[n];
-    }
-    /** @} */
-};
-
-static future<> get_map_value(metrics_families_per_shard& vec, int handle) {
-    vec.resize(this_smp_shard_count());
-    co_await parallel_for_each(std::views::iota(0u, this_smp_shard_count()), [handle, &vec] (auto cpu) {
-        return smp::submit_to(cpu, [handle] {
-            return mi::get_values(handle);
-        }).then([&vec, cpu] (auto res) {
-            vec[cpu] = std::move(res);
-        });
-    });
-}
-
-/*!
- * \brief a facade class for metric family
- */
-class metric_family {
-    const sstring* _name = nullptr;
-    uint32_t _size = 0;
-    const mi::metric_family_info* _family_info = nullptr;
-    metric_family_iterator& _iterator_state;
-    metric_family(metric_family_iterator& state) : _iterator_state(state) {
-    }
-    metric_family(const sstring* name , uint32_t size, const mi::metric_family_info* family_info, metric_family_iterator& state) :
-        _name(name), _size(size), _family_info(family_info), _iterator_state(state) {
-    }
-    metric_family(const metric_family& info, metric_family_iterator& state) :
-        metric_family(info._name, info._size, info._family_info, state) {
-    }
-public:
-    metric_family(const metric_family&) = delete;
-    metric_family(metric_family&&) = delete;
-
-    const sstring& name() const {
-        return *_name;
-    }
-
-    uint32_t size() const {
-        return _size;
-    }
-
-    const mi::metric_family_info& metadata() const {
-        return *_family_info;
-    }
-
-    void foreach_metric(std::function<void(const mi::metric_value&, const mi::metric_series_metadata&)>&& f);
-
-    bool end() const {
-        return !_name || !_family_info;
-    }
-    friend class metric_family_iterator;
-};
-
-class metric_family_iterator {
-    const metrics_families_per_shard& _families;
-    std::vector<size_t> _positions;
-    metric_family _info;
-
-    void next() {
-        if (_positions.empty()) {
-            return;
-        }
-        const sstring *new_name = nullptr;
-        const mi::metric_family_info* new_family_info = nullptr;
-        _info._size = 0;
-        for (auto&& i : boost::combine(_positions, _families)) {
-            auto& pos_in_metric_per_shard = boost::get<0>(i);
-            auto& metric_family = boost::get<1>(i);
-            if (_info._name &&  pos_in_metric_per_shard < metric_family->metadata->size() &&
-                    metric_family->metadata->at(pos_in_metric_per_shard).mf.name.compare(*_info._name) <= 0) {
-                pos_in_metric_per_shard++;
-            }
-            if (pos_in_metric_per_shard >= metric_family->metadata->size()) {
-                // no more metric family in this shard
-                continue;
-            }
-            auto& metadata = metric_family->metadata->at(pos_in_metric_per_shard);
-            int cmp = (!new_name) ? -1 : metadata.mf.name.compare(*new_name);
-            if (cmp < 0) {
-                new_name = &metadata.mf.name;
-                new_family_info = &metadata.mf;
-                _info._size = 0;
-            }
-            if (cmp <= 0) {
-                _info._size += metadata.metrics.size();
-            }
-        }
-        _info._name = new_name;
-        _info._family_info = new_family_info;
-    }
-
-public:
-    metric_family_iterator() = delete;
-    metric_family_iterator(const metric_family_iterator& o) : _families(o._families), _positions(o._positions), _info(*this) {
-        next();
-    }
-
-    metric_family_iterator(metric_family_iterator&& o) : _families(o._families), _positions(std::move(o._positions)),
-            _info(*this) {
-        next();
-    }
-
-    metric_family_iterator(const metrics_families_per_shard& families,
-            unsigned shards)
-        : _families(families), _positions(shards, 0), _info(*this) {
-        next();
-    }
-
-    metric_family_iterator(const metrics_families_per_shard& families,
-            std::vector<size_t>&& positions)
-        : _families(families), _positions(std::move(positions)), _info(*this) {
-        next();
-    }
-
-    metric_family_iterator& operator++() {
-        next();
-        return *this;
-    }
-
-    metric_family_iterator operator++(int) {
-        metric_family_iterator previous(*this);
-        next();
-        return previous;
-    }
-
-    bool operator!=(const metric_family_iterator& o) const {
-        return !(*this == o);
-    }
-
-    bool operator==(const metric_family_iterator& o) const {
-        if (end()) {
-            return o.end();
-        }
-        if (o.end()) {
-            return false;
-        }
-        return name() == o.name();
-    }
-
-    metric_family& operator*() {
-        return _info;
-    }
-
-    metric_family* operator->() {
-        return &_info;
-    }
-    const sstring& name() const {
-        return *_info._name;
-    }
-
-    uint32_t size() const {
-        return _info._size;
-    }
-
-    const mi::metric_family_info& metadata() const {
-        return *_info._family_info;
-    }
-
-    bool end() const {
-        return _positions.empty() || _info.end();
-    }
-
-    void foreach_metric(std::function<void(const mi::metric_value&, const mi::metric_series_metadata&)>&& f) {
-        // iterating over the shard vector and the position vector
-        for (auto&& i : boost::combine(_positions, _families)) {
-            auto& pos_in_metric_per_shard = boost::get<0>(i);
-            auto& metric_family = boost::get<1>(i);
-            if (pos_in_metric_per_shard >= metric_family->metadata->size()) {
-                // no more metric family in this shard
-                continue;
-            }
-            auto& metadata = metric_family->metadata->at(pos_in_metric_per_shard);
-            // the the name is different, that means that on this shard, the metric family
-            // does not exist, because everything is sorted by metric family name, this is fine.
-            if (metadata.mf.name == name()) {
-                const mi::value_vector& values = metric_family->values[pos_in_metric_per_shard];
-                const mi::metric_metadata_fifo& metrics_metadata = metadata.metrics;
-                for (auto&& vm : boost::combine(values, metrics_metadata)) {
-                    auto& value = boost::get<0>(vm);
-                    auto& metric_metadata = boost::get<1>(vm);
-                    f(value, metric_metadata);
-                }
-            }
-        }
-    }
-
-};
-
-void metric_family::foreach_metric(std::function<void(const mi::metric_value&, const mi::metric_series_metadata&)>&& f) {
-    _iterator_state.foreach_metric(std::move(f));
-}
-
-class metric_family_range {
-    metric_family_iterator _begin;
-    metric_family_iterator _end;
-public:
-    metric_family_range(const metrics_families_per_shard& families) : _begin(families, this_smp_shard_count()),
-        _end(metric_family_iterator(families, 0))
-    {
-    }
-
-    metric_family_range(const metric_family_iterator& b, const metric_family_iterator& e) : _begin(b), _end(e)
-    {
-    }
-
-    metric_family_iterator begin() const {
-        return _begin;
-    }
-
-    metric_family_iterator end() const {
-        return _end;
-    }
-};
-
-metric_family_iterator metrics_families_per_shard::find_bound(const sstring& family_name, comp_function comp) const {
-    std::vector<size_t> positions;
-    positions.reserve(this_smp_shard_count());
-
-    for (auto& shard_info : _data) {
-        std::vector<mi::metric_family_metadata>& metadata = *(shard_info->metadata);
-        std::vector<mi::metric_family_metadata>::iterator it_b = boost::range::upper_bound(metadata, family_name, comp);
-        positions.emplace_back(it_b - metadata.begin());
-    }
-    return metric_family_iterator(*this, std::move(positions));
-
-}
-
-metric_family_iterator metrics_families_per_shard::lower_bound(const sstring& family_name) const {
-    return find_bound(family_name, [](const sstring& a, const mi::metric_family_metadata& b) {
-        //sstring doesn't have a <= operator
-        return a < b.mf.name || a == b.mf.name;
-    });
-}
-
-metric_family_iterator metrics_families_per_shard::upper_bound(const sstring& family_name) const {
-    return find_bound(family_name, [](const sstring& a, const mi::metric_family_metadata& b) {
-        return a < b.mf.name;
-    });
-}
-
-/*!
- * \brief a helper function to get metric family range
- * if metric_family_name is empty will return everything, if not, it will return
- * the range of metric family that match the metric_family_name.
- *
- * if prefix is true the match will be based on prefix
- */
-metric_family_range get_range(const metrics_families_per_shard& mf, const sstring& metric_family_name, bool prefix) {
-    if (metric_family_name == "") {
-        return metric_family_range(mf);
-    }
-    auto upper_bount_prefix = metric_family_name;
-    ++upper_bount_prefix.back();
-    if (prefix) {
-        return metric_family_range(mf.lower_bound(metric_family_name), mf.lower_bound(upper_bount_prefix));
-    }
-    auto lb = mf.lower_bound(metric_family_name);
-    if (lb.end() || lb->name() != metric_family_name) {
-        return metric_family_range(lb, lb); // just return an empty range
-    }
-    auto up = lb;
-    ++up;
-    return metric_family_range(lb, up);
-
-}
-
-
 template <typename Extra = no_label>
-static inline void write_series(buf_t& buf, std::string_view name, const labels_type& labels, const config& ctx, auto v, std::string_view suffix, Extra e = {}) {
+static inline void write_series(buf_t& buf, std::string_view name, const auto& labels, const config& ctx, auto v, std::string_view suffix, Extra e = {}) {
     write_name_and_labels(buf, name, suffix, labels, ctx, e);
     static constexpr auto format = std::is_floating_point_v<decltype(v)> ? "{:g}\n" : "{}\n";
     fmt::format_to(buf.back_insert_begin(), FMT_COMPILE(format), v);
@@ -838,7 +443,7 @@ struct extra_label {
     std::string_view name, value;
 };
 
-void write_histogram(buf_t& buf, const config& ctx, std::string_view name, const seastar::metrics::histogram& h, const labels_type& labels) noexcept {
+void write_histogram(buf_t& buf, const config& ctx, std::string_view name, const seastar::metrics::histogram& h, const auto& labels) noexcept {
 
     auto write_one = [&] (auto v, std::string_view suffix) {
         write_series(buf, name, labels, ctx, v, suffix);
@@ -854,7 +459,7 @@ void write_histogram(buf_t& buf, const config& ctx, std::string_view name, const
     write_series(buf, name, labels, ctx, h.sample_count, "_bucket", extra_label{"le", "+Inf"} );
 }
 
-void write_summary(buf_t& buf, const config& ctx, std::string_view name, const seastar::metrics::histogram& h, const labels_type& labels) noexcept {
+void write_summary(buf_t& buf, const config& ctx, std::string_view name, const seastar::metrics::histogram& h, const auto& labels) noexcept {
 
     auto write_one = [&] (auto v, std::string_view suffix) {
         write_series(buf, name, labels, ctx, v, suffix);
@@ -911,109 +516,734 @@ details::family_filter_t details::make_family_filter(std::vector<details::name_f
     };
 }
 
-struct write_context {
-    output_stream<char>& out;
-    const config& ctx;
-    const metric_family_range m;
-    const write_body_args args;
+/*
+ * A scrape renders every shard's series on the shard that owns them, walking
+ * the live registry, so registering or unregistering a metric never forces a
+ * copy of the whole registry. Only rendered bytes and aggregation partials
+ * cross shards.
+ *
+ * Each shard returns its families in name order, in batches:
+ *
+ *   serving shard                     owner shards 0..N-1
+ *   -------------                     -------------------
+ *   merge batches by family name <--- shard_batch{family_part...}
+ *     header (lowest shard's metadata)
+ *     parts in shard order
+ *     merged aggregation partials
+ *
+ * A family that does not fit in a batch is split into several parts; every
+ * part but the last has `last == false` and the shard's next batch starts
+ * with the rest of that family.
+ */
+namespace {
 
-    future<> write_text_representation();
-    future<> write_protobuf_representation();
+constexpr size_t batch_bytes_limit = 128 * 1024;
+constexpr size_t batch_series_limit = 8 * 1024;
+constexpr size_t text_chunk_size = 32 * 1024;
+// Rough protobuf size of a series, to bound batches in protobuf mode
+// without computing the encoded size of every metric.
+constexpr size_t proto_series_estimate = 64;
+constexpr size_t proto_bucket_estimate = 24;
+
+using aggregated_values = metric_aggregate_by_labels::map_type;
+
+// A batch's rendered text, in fixed size chunks so a large batch never
+// needs one large allocation. Parts refer to byte ranges in it.
+class chunked_text {
+    std::vector<temporary_buffer<char>> _chunks;
+    size_t _size = 0;
+public:
+    void append(std::string_view sv) {
+        while (!sv.empty()) {
+            auto used = _size % text_chunk_size;
+            if (used == 0 && _size == _chunks.size() * text_chunk_size) {
+                _chunks.emplace_back(text_chunk_size);
+            }
+            auto n = std::min(sv.size(), text_chunk_size - used);
+            std::copy_n(sv.data(), n, _chunks.back().get_write() + used);
+            _size += n;
+            sv.remove_prefix(n);
+        }
+    }
+
+    size_t size() const noexcept {
+        return _size;
+    }
+
+    /// The contiguous pieces of [begin, end).
+    std::string_view piece(size_t begin, size_t end) const noexcept {
+        auto chunk = begin / text_chunk_size;
+        auto offset = begin % text_chunk_size;
+        auto n = std::min(end - begin, text_chunk_size - offset);
+        return {_chunks[chunk].get() + offset, n};
+    }
 };
 
-future<> write_context::write_text_representation() {
-    return seastar::async([this] {
-        buf_t s;
-        for (metric_family& metric_family : m) {
-            if (!args.family_filter(metric_family.name())) {
+// A string in its batch's `strings`.
+struct string_ref {
+    size_t offset = 0;
+    size_t size = 0;
+};
+
+// One shard's series of one family, or a part of them.
+struct family_part {
+    string_ref name;
+    mi::data_type type = mi::data_type::GAUGE;
+    // Only set on a family's first part.
+    string_ref help;
+    // At least one series passed the filters.
+    bool has_series = false;
+    // False if the family continues in the shard's next batch.
+    bool last = true;
+    // Rendered series, text format: a range of the batch's text.
+    size_t text_begin = 0;
+    size_t text_end = 0;
+    // Serialized `metric` entries of a MetricFamily, protobuf format.
+    std::string proto;
+    std::optional<pm::MetricType> proto_type;
+    // The family aggregates; its partial sums are the batch's
+    // aggregates [agg_begin, agg_end).
+    bool aggregated = false;
+    size_t agg_begin = 0;
+    size_t agg_end = 0;
+};
+
+// One partial sum of an aggregated family. Its key and labels are in the
+// batch's strings, so a batch of many aggregated families holds a few large
+// buffers rather than a map and label set per family until the serving
+// shard is done with it.
+struct agg_entry {
+    string_ref key;
+    size_t hash;
+    // The batch's labels [labels_begin, labels_end).
+    size_t labels_begin;
+    size_t labels_end;
+    mi::metric_value value;
+};
+
+struct shard_batch {
+    std::deque<family_part> parts;
+    chunked_text text;
+    // Names and help of the parts: one buffer rather than a heap string
+    // per part.
+    std::string strings;
+    std::vector<agg_entry> aggregates;
+    std::vector<std::pair<string_ref, string_ref>> labels;
+    bool done = false;
+
+    string_ref add_string(std::string_view sv) {
+        string_ref ref{strings.size(), sv.size()};
+        strings.append(sv);
+        return ref;
+    }
+
+    std::string_view view(string_ref ref) const noexcept {
+        return std::string_view(strings).substr(ref.offset, ref.size);
+    }
+};
+
+using batch_ptr = foreign_ptr<std::unique_ptr<shard_batch>>;
+
+class shard_collector {
+    shared_ptr<mi::impl> _impl;
+    // Both live on the serving shard, which waits for every batch, and are
+    // only read here.
+    const config& _ctx;
+    const write_body_args& _args;
+    // The next batch starts after this family, or inside it after the
+    // series with these labels.
+    std::optional<sstring> _family;
+    mi::internalized_labels_ref _labels;
+    bool _done = false;
+    buf_t _buf;
+    std::string _prefixed_name;
+    label_key _scratch;
+    // The current part's partial sums, moved into the batch when it ends.
+    aggregated_values _agg;
+    pm::MetricFamily _mtf;
+
+public:
+    shard_collector(int handle, const config& ctx, const write_body_args& args)
+        : _impl(mi::get_local_impl(handle)), _ctx(ctx), _args(args) {}
+
+    future<batch_ptr> next_batch();
+
+private:
+    // \p first is false for the rest of a family split across batches.
+    family_part& start_part(shard_batch& batch, const sstring& name, const mi::metric_family_info* info, bool first) {
+        auto& part = batch.parts.emplace_back();
+        part.name = batch.add_string(name);
+        part.text_begin = part.text_end = batch.text.size();
+        if (!info) {
+            return part;
+        }
+        _prefixed_name.assign(_ctx.prefix);
+        _prefixed_name += '_';
+        _prefixed_name += std::string_view(name);
+        part.type = info->type;
+        if (first && _args.show_help) {
+            part.help = batch.add_string(info->d.str());
+        }
+        if (_args.enable_aggregation && !info->aggregate_labels.empty()) {
+            part.aggregated = true;
+            part.agg_begin = part.agg_end = batch.aggregates.size();
+        }
+        return part;
+    }
+
+    void move_aggregates(shard_batch& batch, family_part& part) {
+        for (auto& [key, value] : _agg) {
+            auto& entry = batch.aggregates.emplace_back(agg_entry{
+                .key = batch.add_string(key.key),
+                .hash = key.hash,
+                .labels_begin = batch.labels.size(),
+                .labels_end = batch.labels.size(),
+                .value = std::move(value.m),
+            });
+            for (const auto& [name, label] : value.labels) {
+                batch.labels.emplace_back(batch.add_string(name), batch.add_string(label.value()));
+            }
+            entry.labels_end = batch.labels.size();
+        }
+        part.agg_end = batch.aggregates.size();
+        // clear() keeps the buckets and zeroes them, which would make every
+        // small family after a large one pay for it.
+        if (_agg.bucket_count() > 1024) {
+            _agg = aggregated_values{};
+        } else {
+            _agg.clear();
+        }
+    }
+
+    void finish_part(shard_batch& batch, family_part& part, bool last) {
+        part.last = last;
+        if (part.aggregated) {
+            move_aggregates(batch, part);
+        }
+        if (!_args.use_protobuf_format) {
+            return;
+        }
+        if (_mtf.metric_size() > 0) {
+            part.proto_type = _mtf.type();
+            _mtf.clear_type();
+            _mtf.SerializeToString(&part.proto);
+        }
+        _mtf.Clear();
+    }
+
+    size_t add_series(shard_batch& batch, family_part& part, const mi::metric_family_info& info,
+            const mi::metric_value& value, const labels_type& labels) {
+        if (part.aggregated) {
+            metric_aggregate_by_labels::add_to(_agg, info.aggregate_labels, _scratch, value, labels);
+            return proto_series_estimate;
+        }
+        if (_args.use_protobuf_format) {
+            fill_metric(_mtf, value, labels, _ctx);
+            if (value.type() == mi::data_type::HISTOGRAM || value.type() == mi::data_type::SUMMARY) {
+                return proto_series_estimate + proto_bucket_estimate * value.get_histogram().buckets.size();
+            }
+            return proto_series_estimate;
+        }
+        _buf.clear();
+        if (value.type() == mi::data_type::SUMMARY) {
+            write_summary(_buf, _ctx, _prefixed_name, value.get_histogram(), labels);
+        } else if (value.type() == mi::data_type::HISTOGRAM) {
+            write_histogram(_buf, _ctx, _prefixed_name, value.get_histogram(), labels);
+        } else {
+            write_name_and_labels(_buf, _prefixed_name, "", labels, _ctx);
+            write_value_as_string(_buf, value);
+        }
+        batch.text.append(_buf.str());
+        part.text_end = batch.text.size();
+        return _buf.size();
+    }
+};
+
+future<batch_ptr> shard_collector::next_batch() {
+    auto batch = std::make_unique<shard_batch>();
+    if (_done) {
+        batch->done = true;
+        co_return make_foreign(std::move(batch));
+    }
+    const auto& map = _impl->get_value_map();
+    size_t bytes = 0;
+    size_t series = 0;
+    auto full = [&] {
+        return bytes >= batch_bytes_limit || series >= batch_series_limit;
+    };
+    family_part* part = nullptr;
+
+    // Iterators do not survive a yield or a batch boundary: the walk always
+    // resumes from _family and _labels.
+    bool in_family = _family && _labels;
+    auto fam_it = !_family ? map.begin() : in_family ? map.find(*_family) : map.upper_bound(*_family);
+
+    while (true) {
+        mi::metric_family::const_iterator series_it;
+        if (in_family) {
+            if (fam_it == map.end()) {
+                // The family went away while we were not looking; close it.
+                if (!part) {
+                    part = &start_part(*batch, *_family, nullptr, false);
+                }
+                finish_part(*batch, *part, true);
+                part = nullptr;
+                in_family = false;
+                _labels = nullptr;
+                fam_it = map.upper_bound(*_family);
                 continue;
             }
-            auto name = ctx.prefix + "_" + metric_family.name();
-            bool found = false;
-            metric_aggregate_by_labels aggregated_values(metric_family.metadata().aggregate_labels);
-            bool should_aggregate = args.enable_aggregation && !metric_family.metadata().aggregate_labels.empty();
-            metric_family.foreach_metric([this, &s, &found, &name, &metric_family, &aggregated_values, should_aggregate](const mi::metric_value& value, const mi::metric_series_metadata& value_info) mutable {
-                s.clear();
-                if ((value_info.should_skip_when_empty() && value.is_empty()) || !args.filter(value_info.labels())) {
-                    return;
+            if (!part) {
+                part = &start_part(*batch, fam_it->first, &fam_it->second.info(), false);
+            }
+            series_it = fam_it->second.upper_bound(_labels->labels());
+        } else {
+            if (fam_it == map.end()) {
+                break;
+            }
+            if (!_args.family_filter(fam_it->first)) {
+                ++fam_it;
+                continue;
+            }
+            series_it = fam_it->second.begin();
+        }
+
+        const auto& family = fam_it->second;
+        bool yield_in_family = false;
+        for (; series_it != family.end(); ++series_it) {
+            const auto& rm = series_it->second;
+            if (!rm || !rm->is_enabled()) {
+                continue;
+            }
+            if (!part) {
+                part = &start_part(*batch, fam_it->first, &family.info(), true);
+            }
+            auto value = (*rm)();
+            ++series;
+            const auto& labels = rm->get_id().labels();
+            if (!(rm->get_skip_when_empty() && value.is_empty()) && _args.filter(labels)) {
+                part->has_series = true;
+                bytes += add_series(*batch, *part, family.info(), value, labels);
+            }
+            if (std::next(series_it) == family.end()) {
+                break;
+            }
+            // An aggregated family renders no text and its partial sums are
+            // bounded by its keys, so it stays in one batch: cutting it
+            // would make the serving shard keep and merge the sums of every
+            // cut.
+            const bool cut = !part->aggregated && full();
+            if (cut || need_preempt()) {
+                _family = fam_it->first;
+                _labels = series_it->first.labels_ref();
+                if (cut) {
+                    finish_part(*batch, *part, false);
+                    co_return make_foreign(std::move(batch));
                 }
-                if (!found) {
-                    if (args.show_help && metric_family.metadata().d.str() != "") {
-                        s << "# HELP " << name << " " <<  metric_family.metadata().d.str() << "\n";
-                    }
-                    s << "# TYPE " << name << " " << to_string(metric_family.metadata().type) << "\n";
-                    found = true;
-                }
-                if (should_aggregate) {
-                    aggregated_values.add(value, value_info.labels());
-                } else if (value.type() == mi::data_type::SUMMARY) {
-                    write_summary(s, ctx, name, value.get_histogram(), value_info.labels());
-                } else if (value.type() == mi::data_type::HISTOGRAM) {
-                    write_histogram(s, ctx, name, value.get_histogram(), value_info.labels());
-                } else {
-                    write_name_and_labels(s, name, "", value_info.labels(), ctx);
-                    write_value_as_string(s, value);
-                }
-                out.write(s.data(), s.size()).get();
-                thread::maybe_yield();
-            });
-            if (!aggregated_values.empty()) {
-                for (auto&& h : aggregated_values.get_values()) {
-                    s.clear();
-                    // Labels are already filtered (aggregated labels removed)
-                    auto& labels = h.second.labels;
-                    auto& value = h.second.m;
-                    if (value.type() == mi::data_type::HISTOGRAM) {
-                        write_histogram(s, ctx, name, value.get_histogram(), labels);
-                    } else {
-                        write_name_and_labels(s, name, "", labels, ctx);
-                        write_value_as_string(s, value);
-                    }
-                    out.write(s.data(), s.size()).get();
-                    thread::maybe_yield();
-                }
+                yield_in_family = true;
+                break;
             }
         }
-    });
+        if (yield_in_family) {
+            co_await coroutine::maybe_yield();
+            in_family = true;
+            fam_it = map.find(*_family);
+            continue;
+        }
+
+        if (part) {
+            finish_part(*batch, *part, true);
+            part = nullptr;
+        }
+        in_family = false;
+        _labels = nullptr;
+        if (full()) {
+            _family = fam_it->first;
+            co_return make_foreign(std::move(batch));
+        }
+        if (need_preempt()) {
+            _family = fam_it->first;
+            co_await coroutine::maybe_yield();
+            fam_it = map.upper_bound(*_family);
+        } else {
+            ++fam_it;
+        }
+    }
+    _done = true;
+    batch->done = true;
+    co_return make_foreign(std::move(batch));
 }
 
-future<> write_context::write_protobuf_representation() {
-    return do_for_each(m, [this](metric_family& metric_family) mutable {
-        if (!args.family_filter(metric_family.name())) {
-            return make_ready_future<>();
-        }
-        std::string s;
-        google::protobuf::io::StringOutputStream os(&s);
-        metric_aggregate_by_labels aggregated_values(metric_family.metadata().aggregate_labels);
-        bool should_aggregate = args.enable_aggregation && !metric_family.metadata().aggregate_labels.empty();
-        auto& name = metric_family.name();
-        pm::MetricFamily mtf;
-        bool empty_metric = true;
-        mtf.set_name(fmt::format("{}_{}", ctx.prefix, name));
-        mtf.mutable_metric()->Reserve(metric_family.size());
-        metric_family.foreach_metric([this, &mtf, &aggregated_values, &empty_metric, should_aggregate](const auto& value, const auto& value_info) {
-            if ((value_info.should_skip_when_empty() && value.is_empty()) || !args.filter(value_info.labels())) {
-                return;
-            }
-            if (should_aggregate) {
-                aggregated_values.add(value, value_info.labels());
-            } else {
-                fill_metric(mtf, value, value_info.labels(), ctx);
-                empty_metric = false;
-            }
+struct shard_source {
+    unsigned shard = 0;
+    foreign_ptr<std::unique_ptr<shard_collector>> collector;
+    batch_ptr batch;
+    size_t pos = 0;
+
+    bool has_head() const noexcept {
+        return batch && pos < batch->parts.size();
+    }
+
+    bool needs_fetch() const noexcept {
+        return !has_head() && !(batch && batch->done);
+    }
+
+    const family_part& head() const noexcept {
+        return batch->parts[pos];
+    }
+
+    std::string_view head_name() const noexcept {
+        return batch->view(head().name);
+    }
+
+    // The batch after `batch`, requested as soon as `batch` arrived, so the
+    // shard renders it while the serving shard writes the others.
+    std::optional<future<batch_ptr>> next;
+
+    future<batch_ptr> request() {
+        return smp::submit_to(shard, [c = collector.get()] {
+            return c->next_batch();
         });
-        for (auto& [_, value] : aggregated_values.get_values()) {
-            fill_metric(mtf, value.m, value.labels, ctx);
-            empty_metric = false;
+    }
+
+    future<> fetch() {
+        auto f = next ? std::move(*next) : request();
+        next.reset();
+        batch = co_await std::move(f);
+        pos = 0;
+        if (!batch->done) {
+            next = request();
         }
-        if (empty_metric) {
+    }
+
+    // The collector must outlive a batch it is still rendering.
+    future<> drain() {
+        if (!next) {
             return make_ready_future<>();
         }
-        if (!write_delimited_to(mtf, &os)) {
-            seastar_logger.warn("Failed to write protobuf metrics");
+        auto f = std::move(*next);
+        next.reset();
+        return f.discard_result().handle_exception([] (std::exception_ptr) {});
+    }
+
+    future<> fill() {
+        while (needs_fetch()) {
+            co_await fetch();
         }
-        return out.write(s);
-    });
+    }
+};
+
+class families_writer {
+    output_stream<char>& _out;
+    const config& _ctx;
+    const write_body_args& _args;
+    std::vector<shard_source> _sources;
+    // The shards still holding parts of the family being written.
+    std::vector<shard_source*> _active;
+    buf_t _buf;
+    std::string _prefixed_name;
+    // The family being written; its parts' batches can be replaced while
+    // it is.
+    std::string _name;
+    std::vector<const std::string*> _proto_parts;
+
+    struct agg_key {
+        std::string_view key;
+        size_t hash;
+        bool operator==(const agg_key&) const noexcept = default;
+    };
+    struct agg_key_hash {
+        size_t operator()(const agg_key& k) const noexcept {
+            return k.hash;
+        }
+    };
+    struct output_aggregate {
+        const shard_batch* batch;
+        const agg_entry* entry;
+        // Set once a second partial sum of the key is added.
+        std::optional<mi::metric_value> sum;
+
+        const mi::metric_value& value() const noexcept {
+            return sum ? *sum : entry->value;
+        }
+    };
+    // The aggregated series of the family being written, in the order the
+    // old single map produced them: first seen first.
+    std::vector<output_aggregate> _aggregates;
+    ankerl::unordered_dense::map<agg_key, size_t, agg_key_hash> _aggregate_index;
+    std::vector<flat_label> _labels;
+    // Protobuf: batches whose parts are written once their family is done.
+    std::vector<batch_ptr> _retained;
+
+public:
+    families_writer(output_stream<char>& out, const config& ctx, const write_body_args& args)
+        : _out(out), _ctx(ctx), _args(args), _sources(this_smp_shard_count()) {}
+
+    // A thread rather than coroutines: a coroutine frame per family made
+    // scrapes of many small families about 10% slower.
+    future<> write() {
+        return seastar::async([this] { write_in_thread(); }).finally([this] {
+            return parallel_for_each(_sources, [] (shard_source& src) {
+                return src.drain();
+            });
+        });
+    }
+
+private:
+    void write_in_thread() {
+        start_collectors();
+        while (true) {
+            if (std::ranges::any_of(_sources, &shard_source::needs_fetch)) {
+                parallel_for_each(_sources, [] (shard_source& src) {
+                    return src.fill();
+                }).get();
+            }
+            std::optional<std::string_view> next;
+            for (auto& src : _sources) {
+                if (src.has_head() && (!next || src.head_name() < *next)) {
+                    next = src.head_name();
+                }
+            }
+            if (!next) {
+                break;
+            }
+            write_family(*next);
+            // Writes to the stream are often ready, so they do not yield.
+            thread::maybe_yield();
+        }
+    }
+
+    void start_collectors() {
+        parallel_for_each(std::views::iota(0u, this_smp_shard_count()), [this] (unsigned shard) {
+            return smp::submit_to(shard, [handle = _ctx.handle, &ctx = _ctx, &args = _args] {
+                return make_foreign(std::make_unique<shard_collector>(handle, ctx, args));
+            }).then([this, shard] (foreign_ptr<std::unique_ptr<shard_collector>> collector) {
+                _sources[shard].shard = shard;
+                _sources[shard].collector = std::move(collector);
+            });
+        }).get();
+    }
+
+    struct family_meta {
+        sstring help;
+        mi::data_type type;
+    };
+
+    void write_header(std::string_view help, mi::data_type type) {
+        _buf.clear();
+        if (_args.show_help && !help.empty()) {
+            _buf << "# HELP " << _prefixed_name << " " << help << "\n";
+        }
+        _buf << "# TYPE " << _prefixed_name << " " << to_string(type) << "\n";
+        _out.write(_buf.data(), _buf.size()).get();
+    }
+
+    // Adds a part's partial sums to _aggregates. Partial sums of one key
+    // from several parts are summed in shard order, then in batch order.
+    void collect_aggregates(const shard_batch& batch, const family_part& part, bool first) {
+        for (auto i = part.agg_begin; i < part.agg_end; ++i) {
+            const auto& entry = batch.aggregates[i];
+            if (first) {
+                // One part's keys are unique: no need to index them unless
+                // another part follows.
+                _aggregates.push_back(output_aggregate{&batch, &entry, std::nullopt});
+                continue;
+            }
+            auto [it, inserted] = _aggregate_index.try_emplace(
+                agg_key{batch.view(entry.key), entry.hash}, _aggregates.size());
+            if (inserted) {
+                _aggregates.push_back(output_aggregate{&batch, &entry, std::nullopt});
+                continue;
+            }
+            auto& out = _aggregates[it->second];
+            if (!out.sum) {
+                out.sum = out.entry->value;
+            }
+            *out.sum += entry.value;
+        }
+    }
+
+    void index_aggregates() {
+        for (size_t i = 0; i < _aggregates.size(); ++i) {
+            const auto& out = _aggregates[i];
+            _aggregate_index.try_emplace(agg_key{out.batch->view(out.entry->key), out.entry->hash}, i);
+        }
+    }
+
+    std::span<const flat_label> labels_of(const output_aggregate& out) {
+        _labels.clear();
+        for (auto i = out.entry->labels_begin; i < out.entry->labels_end; ++i) {
+            const auto& [name, value] = out.batch->labels[i];
+            _labels.push_back(flat_label{out.batch->view(name), out.batch->view(value)});
+        }
+        return _labels;
+    }
+
+    void reset_aggregates() {
+        _aggregates.clear();
+        // As in the collector: clear() would zero a large bucket array for
+        // every family after a large one.
+        if (_aggregate_index.bucket_count() > 1024) {
+            _aggregate_index = decltype(_aggregate_index){};
+        } else {
+            _aggregate_index.clear();
+        }
+    }
+
+    // Parts are read in place; what is still needed is copied out before a
+    // shard's batch is replaced by its next one.
+    void write_family(std::string_view next) {
+        _name.assign(next);
+        const std::string_view name = _name;
+        _prefixed_name.assign(_ctx.prefix);
+        _prefixed_name += '_';
+        _prefixed_name += std::string_view(name);
+        // The lowest shard holding the family provides its metadata.
+        const family_part* meta = nullptr;
+        const shard_source* meta_src = nullptr;
+        std::optional<family_meta> meta_copy;
+        bool header_written = false;
+        size_t aggregated_parts = 0;
+        _proto_parts.clear();
+        std::optional<pm::MetricType> proto_type;
+
+        // Every shard holding the family has its first part in hand. Take one
+        // batch's part from each in turn, in shard order: a family can span
+        // many batches, and taking a shard's parts all at once would leave
+        // the other shards idle until it is done. The order only depends on
+        // where batches end, so it is the same from scrape to scrape.
+        _active.clear();
+        for (auto& src : _sources) {
+            if (src.has_head() && src.head_name() == name) {
+                _active.push_back(&src);
+            }
+        }
+        while (!_active.empty()) {
+            size_t kept = 0;
+            for (auto* active : _active) {
+                auto& src = *active;
+                if (!src.has_head()) {
+                    src.fetch().get();
+                    if (!src.has_head() || src.head_name() != name) {
+                        continue;
+                    }
+                }
+                const auto& part = src.head();
+                if (!meta && !meta_copy) {
+                    meta = &part;
+                    meta_src = &src;
+                }
+                if (part.has_series && !header_written && !_args.use_protobuf_format) {
+                    if (meta) {
+                        write_header(meta_src->batch->view(meta->help), meta->type);
+                    } else {
+                        write_header(meta_copy->help, meta_copy->type);
+                    }
+                    header_written = true;
+                }
+                if (part.agg_begin != part.agg_end) {
+                    if (aggregated_parts == 1) {
+                        index_aggregates();
+                    }
+                    collect_aggregates(*src.batch, part, aggregated_parts == 0);
+                    ++aggregated_parts;
+                }
+                if (_args.use_protobuf_format) {
+                    if (!part.proto.empty()) {
+                        _proto_parts.push_back(&part.proto);
+                        proto_type = part.proto_type;
+                    }
+                } else {
+                    for (auto pos = part.text_begin; pos < part.text_end;) {
+                        auto piece = src.batch->text.piece(pos, part.text_end);
+                        _out.write(piece.data(), piece.size()).get();
+                        pos += piece.size();
+                    }
+                }
+                const bool last = part.last;
+                ++src.pos;
+                if (last) {
+                    continue;
+                }
+                // The rest of the family is in the shard's next batch.
+                if (meta_src == &src) {
+                    meta_copy = family_meta{sstring(src.batch->view(meta->help)), meta->type};
+                    meta = nullptr;
+                    meta_src = nullptr;
+                }
+                // Protobuf parts and partial sums are read once the family
+                // is done.
+                if (_args.use_protobuf_format || part.aggregated) {
+                    _retained.push_back(std::move(src.batch));
+                }
+                _active[kept++] = active;
+            }
+            _active.resize(kept);
+            thread::maybe_yield();
+        }
+
+        if (_args.use_protobuf_format) {
+            write_protobuf_family(name, _proto_parts, proto_type);
+        } else {
+            for (const auto& out : _aggregates) {
+                const auto& value = out.value();
+                const auto labels = labels_of(out);
+                _buf.clear();
+                // Labels are already filtered (aggregated labels removed)
+                if (value.type() == mi::data_type::HISTOGRAM) {
+                    write_histogram(_buf, _ctx, _prefixed_name, value.get_histogram(), labels);
+                } else {
+                    write_name_and_labels(_buf, _prefixed_name, "", labels, _ctx);
+                    write_value_as_string(_buf, value);
+                }
+                _out.write(_buf.data(), _buf.size()).get();
+                thread::maybe_yield();
+            }
+        }
+        reset_aggregates();
+        _retained.clear();
+    }
+
+    // Writes the delimited MetricFamily the parts belong to. A message
+    // serializes as the concatenation of its fields in field number order,
+    // so the shards' `metric` entries follow the name and type unchanged.
+    void write_protobuf_family(std::string_view name, const std::vector<const std::string*>& parts,
+            std::optional<pm::MetricType> type) {
+        pm::MetricFamily tail;
+        for (const auto& out : _aggregates) {
+            fill_metric(tail, out.value(), labels_of(out), _ctx);
+        }
+        if (tail.metric_size() > 0) {
+            type = tail.type();
+            tail.clear_type();
+        }
+        if (parts.empty() && tail.metric_size() == 0) {
+            return;
+        }
+        pm::MetricFamily head;
+        head.set_name(fmt::format("{}_{}", _ctx.prefix, name));
+        head.set_type(*type);
+        const std::string head_bytes = head.SerializeAsString();
+        const std::string tail_bytes = tail.SerializeAsString();
+        size_t size = head_bytes.size() + tail_bytes.size();
+        for (auto* p : parts) {
+            size += p->size();
+        }
+        std::string delimiter;
+        {
+            google::protobuf::io::StringOutputStream os(&delimiter);
+            google::protobuf::io::CodedOutputStream output(&os);
+            output.WriteVarint64(size);
+        }
+        _out.write(delimiter).get();
+        _out.write(head_bytes).get();
+        for (auto* p : parts) {
+            _out.write(p->data(), p->size()).get();
+        }
+        _out.write(tail_bytes).get();
+    }
+};
+
 }
 
 bool is_accept_protobuf(const std::string& accept) {
@@ -1109,19 +1339,8 @@ private:
 
     future<> write_body(write_body_args args, output_stream<char>&& out_stream) {
         auto s = std::move(out_stream);
-        metrics_families_per_shard families;
-        co_await get_map_value(families, _ctx.handle);
-        bool use_protobuf = args.use_protobuf_format;
-
-        write_context context{
-            .out = s,
-            .ctx = _ctx,
-            .m = metric_family_range(families),
-            .args = std::move(args)
-        };
-
-        co_return co_await (use_protobuf ? context.write_protobuf_representation() : context.write_text_representation())
-                .finally([&s] { return s.close(); });
+        families_writer writer(s, _ctx, args);
+        co_return co_await writer.write().finally([&s] { return s.close(); });
     }
 
     friend details::test_access;
