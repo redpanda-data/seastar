@@ -958,6 +958,7 @@ target_link_libraries (seastar
     lz4::lz4
     unordered_dense::unordered_dense
     absl::hash
+    absl::btree
   PRIVATE
     ${CMAKE_DL_LIBS}
     StdAtomic::atomic

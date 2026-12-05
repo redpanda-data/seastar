@@ -51,11 +51,15 @@ namespace {
 [[maybe_unused]] void remove_existing_metrics() {
     const auto& map = seastar::metrics::impl::get_value_map();
 
+    // Unregistering erases from the map, so collect the ids first.
+    std::vector<seastar::metrics::impl::metric_id> ids;
     for (auto& family : map) {
-        auto name = family.first;
         for (auto& series: family.second) {
-            seastar::metrics::impl::unregister_metric(series.second->get_id());
+            ids.push_back(series.second->get_id());
         }
+    }
+    for (auto& id : ids) {
+        seastar::metrics::impl::unregister_metric(id);
     }
 
     assert(seastar::metrics::impl::get_value_map().size() == 0);
