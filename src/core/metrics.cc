@@ -691,7 +691,7 @@ future<metric_relabeling_result> impl::set_relabel_configs(const std::vector<rel
             if (metric->first.labels() != metric->second->info().id.labels()) {
                 // If a metric labels were changed, we should remove it from the map, and place it back again
                 rms.push_back(metric->second);
-                family.second.erase(metric++);
+                metric = family.second.erase(metric);
                 dirty();
             } else {
                 ++metric;

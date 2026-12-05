@@ -25,6 +25,22 @@
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/sharded.hh>
 #include <boost/functional/hash.hpp>
+// abseil LTS 20220623 and earlier include <ciso646> from
+// absl/base/options.h. libstdc++ 16 warns on that header for C++20 and later,
+// and seastar builds with -Werror.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-W#warnings"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcpp"
+#endif
+#include <absl/container/btree_map.h>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 #include <deque>
 
@@ -276,7 +292,9 @@ public:
 };
 
 using register_ref = shared_ptr<registered_metric>;
-using metric_instances = std::map<internalized_holder, register_ref, std::less<>>;
+// A btree keeps the series of a family contiguous, so a scrape walking the
+// live registry is about as fast as walking a flat copy of it.
+using metric_instances = absl::btree_map<internalized_holder, register_ref, std::less<>>;
 using metrics_registration = std::vector<register_ref>;
 
 class metric_groups_impl : public metric_groups_def {
@@ -303,6 +321,9 @@ public:
 
     metric_family() = default;
     metric_family(const metric_family&) = default;
+    metric_family(metric_family&&) noexcept = default;
+    metric_family& operator=(const metric_family&) = default;
+    metric_family& operator=(metric_family&&) noexcept = default;
     metric_family(const metric_instances& instances) : _instances(instances) {
     }
     metric_family(const metric_instances& instances, const metric_family_info& info) : _instances(instances), _info(info) {
@@ -352,7 +373,7 @@ public:
         return _instances.empty();
     }
 
-    iterator erase(const_iterator position) {
+    iterator erase(iterator position) {
         return _instances.erase(position);
     }
 
@@ -366,7 +387,7 @@ public:
 
 };
 
-using value_map = std::map<sstring, metric_family>;
+using value_map = absl::btree_map<sstring, metric_family>;
 
 /*!
  * \brief Subset of the per series metadata that is shared via get_values to other shards.
