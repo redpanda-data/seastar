@@ -77,6 +77,10 @@ struct aio_general_context {
     void queue(internal::linux_abi::iocb* iocb);
     // submit all queued iocbs and return their count.
     size_t flush();
+    // number of iocbs queued but not yet submitted to the kernel.
+    size_t queued() const noexcept {
+        return (last - begin) + iocbs_backlog.size();
+    }
 };
 
 class aio_storage_context {
@@ -357,11 +361,18 @@ class reactor_backend_aio : public reactor_backend {
     // signals), the other for non-preempting events (fd poll).
     preempt_io_context _preempting_io; // Used for the timer tick and the high resolution timer
     aio_general_context _polling_io; // FIXME: unify with disk aio_context
+    // Number of iocbs submitted to _polling_io that have not been reaped yet.
+    size_t _polling_io_in_flight = 0;
+    // Once _polling_io_in_flight reaches this value we (rate-limited) warn
+    // that we are approaching --max-networking-io-control-blocks.
+    const size_t _polling_io_warn_threshold;
     hrtimer_aio_completion _hrtimer_poll_completion;
     smp_wakeup_aio_completion _smp_wakeup_aio_completion;
     static file_desc make_timerfd();
     bool await_events(int timeout, const sigset_t* active_sigmask);
     future<> poll(pollable_fd_state& fd, int events);
+    size_t flush_polling_io();
+    void warn_polling_io_near_limit();
 public:
     explicit reactor_backend_aio(reactor& r);
 
