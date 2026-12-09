@@ -623,6 +623,7 @@ bool reactor_backend_aio::await_events(int timeout, const sigset_t* active_sigma
             return true;
         }
         SEASTAR_ASSERT(r != -1);
+        _polling_io_in_flight -= size_t(r);
         for (unsigned i = 0; i != unsigned(r); ++i) {
             did_work = true;
             auto& event = batch[i];
@@ -640,6 +641,11 @@ void reactor_backend_aio::signal_received(int signo, siginfo_t* siginfo, void* i
     _r._signals.action(signo, siginfo, ignore);
 }
 
+// Warn once this percentage of --max-networking-io-control-blocks is in flight.
+// The kernel usually accepts more iocbs than requested in io_setup(), but only
+// the requested amount is guaranteed, so we warn relative to the configured value.
+static constexpr size_t networking_iocb_warn_percent = 90;
+
 reactor_backend_aio::reactor_backend_aio(reactor& r)
     : reactor_backend(uses_blocking_io::no, supports_aio_fdatasync::yes)
     , _r(r)
@@ -647,6 +653,7 @@ reactor_backend_aio::reactor_backend_aio(reactor& r)
     , _storage_context(_r)
     , _preempting_io(_r, _r._task_quota_timer, _hrtimer_timerfd)
     , _polling_io(_r._cfg.max_networking_aio_io_control_blocks)
+    , _polling_io_warn_threshold(std::max<size_t>(1, size_t(_r._cfg.max_networking_aio_io_control_blocks) * networking_iocb_warn_percent / 100))
     , _hrtimer_poll_completion(_r, _hrtimer_timerfd)
     , _smp_wakeup_aio_completion(_r._notify_eventfd)
 {
@@ -670,9 +677,31 @@ bool reactor_backend_aio::reap_kernel_completions() {
     return did_work;
 }
 
+size_t reactor_backend_aio::flush_polling_io() {
+    auto nr = _polling_io.flush();
+    _polling_io_in_flight += nr;
+    if (_polling_io_in_flight >= _polling_io_warn_threshold) {
+        warn_polling_io_near_limit();
+    }
+    return nr;
+}
+
+void reactor_backend_aio::warn_polling_io_near_limit() {
+    static thread_local logger::rate_limit rate_limit(std::chrono::minutes(1));
+    if (rate_limit.rate_limited()) {
+        return;
+    }
+    seastar_logger.warn("linux-aio reactor backend: networking IOCB usage has reached {}% of --max-networking-io-control-blocks"
+                        " ({} in flight, {} waiting to be submitted, configured {})."
+                        " Network I/O may be delayed if the kernel runs out of IOCBs."
+                        " Consider increasing --max-networking-io-control-blocks (and /proc/sys/fs/aio-max-nr accordingly).",
+                        networking_iocb_warn_percent, _polling_io_in_flight, _polling_io.queued(),
+                        _r._cfg.max_networking_aio_io_control_blocks);
+}
+
 bool reactor_backend_aio::kernel_submit_work() {
     _hrtimer_poll_completion.maybe_queue(_polling_io);
-    bool did_work = _polling_io.flush();
+    bool did_work = flush_polling_io();
     did_work |= _storage_context.submit_work();
     return did_work;
 }
@@ -690,7 +719,7 @@ void reactor_backend_aio::wait_and_process_events(const sigset_t* active_sigmask
 
     _hrtimer_poll_completion.maybe_queue(_polling_io);
     _smp_wakeup_aio_completion.maybe_queue(_polling_io);
-    _polling_io.flush();
+    flush_polling_io();
     await_events(timeout, active_sigmask);
     _preempting_io.service_preempting_io(); // clear task quota timer
 }
