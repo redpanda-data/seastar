@@ -20,6 +20,8 @@
 #include <cstddef>
 #include <seastar/core/internal/estimated_histogram.hh>
 #include <seastar/core/iostream.hh>
+#include <seastar/core/map_reduce.hh>
+#include <seastar/core/memory.hh>
 #include <seastar/core/metrics.hh>
 #include <seastar/core/metrics_api.hh>
 #include <seastar/core/metrics_registration.hh>
@@ -36,6 +38,7 @@
 #include <seastar/core/smp.hh>
 #include <seastar/util/later.hh>
 
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <set>
@@ -117,6 +120,11 @@ struct prometheus_test_fixture {
         output_stream<char> out{data_sink{std::make_unique<testing::memory_data_sink_impl>(ss, 4096)}};
         co_await prometheus::details::test_access{}.write_body(std::move(config), std::move(args), std::move(out));
         co_return ss.str();
+    }
+
+    static seastar::future<> scrape_into(data_sink sink, sp::details::write_body_args args) {
+        output_stream<char> out{std::move(sink)};
+        co_await prometheus::details::test_access{}.write_body({}, std::move(args), std::move(out));
     }
 
     static constexpr uint64_t histo_min = 1, histo_max = 1000000;
@@ -964,6 +972,80 @@ SEASTAR_TEST_CASE(test_split_family_order_is_stable) {
     BOOST_REQUIRE_GT(first.size(), 4u * 128 * 1024);
     BOOST_REQUIRE(first == second);
     BOOST_REQUIRE_EQUAL(std::ranges::count(first, '\n'), 2 + 6000 * this_smp_shard_count());
+}
+
+namespace {
+
+// Discards what it is given, counting the lines, so a test's output does not
+// allocate.
+class line_counting_sink final : public data_sink_impl {
+    size_t& _lines;
+public:
+    explicit line_counting_sink(size_t& lines) : _lines(lines) {}
+    future<> put(std::span<temporary_buffer<char>> bufs) override {
+        for (const auto& buf : bufs) {
+            _lines += std::count(buf.begin(), buf.end(), '\n');
+        }
+        return make_ready_future<>();
+    }
+    future<> flush() override { return make_ready_future<>(); }
+    future<> close() override { return make_ready_future<>(); }
+    size_t buffer_size() const noexcept override { return 4096; }
+};
+
+}
+
+SEASTAR_TEST_CASE(test_aggregation_without_large_allocations) {
+#ifdef SEASTAR_DEFAULT_ALLOCATOR
+    co_return;
+#else
+    // A family whose series stay distinct after aggregation: every batch
+    // holds a partial sum per series, and the serving shard one per series.
+    constexpr int series = 8192;
+    co_await smp::invoke_on_all([] {
+        remove_existing_metrics();
+        shard_metrics.emplace();
+        for (int i = 0; i < series; ++i) {
+            shard_metrics->add_group("wide", {sm::make_counter("agg", [] { return 1; }, sm::description("aggregated"),
+                {sm::label("i")(i)}).aggregate({sm::shard_label})});
+        }
+    });
+    // The largest allocation a chunked container makes.
+    constexpr size_t threshold = 128 * 1024 + 1;
+    auto old_threshold = memory::get_large_allocation_warning_threshold();
+    co_await smp::invoke_on_all([] { memory::set_large_allocation_warning_threshold(threshold); });
+    auto large_allocations = [] {
+        return map_reduce(smp::all_cpus(), [](unsigned shard) {
+            return smp::submit_to(shard, [] { return memory::stats().large_allocations(); });
+        }, uint64_t(0), std::plus<>());
+    };
+    auto before = co_await large_allocations();
+
+    size_t lines = 0;
+    std::exception_ptr ex;
+    try {
+        co_await prometheus_test_fixture::scrape_into(data_sink{std::make_unique<line_counting_sink>(lines)}, {
+            .filter = always_true,
+            .family_filter = [](std::string_view) { return true; },
+            .use_protobuf_format = false,
+            .show_help = true,
+            .enable_aggregation = true,
+        });
+    } catch (...) {
+        ex = std::current_exception();
+    }
+
+    auto after = co_await large_allocations();
+    co_await smp::invoke_on_all([old_threshold] {
+        memory::set_large_allocation_warning_threshold(old_threshold);
+        shard_metrics.reset();
+    });
+    if (ex) {
+        std::rethrow_exception(ex);
+    }
+    BOOST_REQUIRE_EQUAL(lines, 2 + series);
+    BOOST_REQUIRE_EQUAL(after, before);
+#endif
 }
 
 namespace {
