@@ -25,6 +25,7 @@
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include "proto/metrics2.pb.h"
 
+#include <seastar/core/chunked_hash_map.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/iostream.hh>
 #include <seastar/core/metrics.hh>
@@ -231,13 +232,6 @@ public:
 
 using buf_t = fmt_buf;
 
-// A label of an aggregated series, pointing into a batch's strings; the
-// value is already escaped.
-struct flat_label {
-    std::string_view first;
-    std::string_view second;
-};
-
 template <typename Value>
 static inline std::string_view label_value(const Value& v) {
     if constexpr (std::is_convertible_v<const Value&, std::string_view>) {
@@ -375,10 +369,6 @@ static inline bool is_internal(const sstring& name) {
         return true;
     }
     return false;
-}
-
-static inline bool is_internal(std::string_view name) {
-    return name.size() >= 2 && name[0] == '_' && name[1] == '_';
 }
 
 [[gnu::always_inline]]
@@ -579,18 +569,12 @@ public:
     }
 };
 
-// A string in its batch's `strings`.
-struct string_ref {
-    size_t offset = 0;
-    size_t size = 0;
-};
-
 // One shard's series of one family, or a part of them.
 struct family_part {
-    string_ref name;
+    sstring name;
     mi::data_type type = mi::data_type::GAUGE;
     // Only set on a family's first part.
-    string_ref help;
+    sstring help;
     // At least one series passed the filters.
     bool has_series = false;
     // False if the family continues in the shard's next batch.
@@ -608,38 +592,23 @@ struct family_part {
     size_t agg_end = 0;
 };
 
-// One partial sum of an aggregated family. Its key and labels are in the
-// batch's strings, so a batch of many aggregated families holds a few large
-// buffers rather than a map and label set per family until the serving
-// shard is done with it.
+// One partial sum of an aggregated family, moved out of the shard's
+// aggregation map.
 struct agg_entry {
-    string_ref key;
+    std::string key;
     size_t hash;
-    // The batch's labels [labels_begin, labels_end).
-    size_t labels_begin;
-    size_t labels_end;
+    // The series' labels without the aggregated ones.
+    labels_type labels;
     mi::metric_value value;
 };
 
 struct shard_batch {
     std::deque<family_part> parts;
     chunked_text text;
-    // Names and help of the parts: one buffer rather than a heap string
-    // per part.
-    std::string strings;
-    std::vector<agg_entry> aggregates;
-    std::vector<std::pair<string_ref, string_ref>> labels;
+    // A deque, like `parts`: a batch can hold a partial sum for every series
+    // in it.
+    std::deque<agg_entry> aggregates;
     bool done = false;
-
-    string_ref add_string(std::string_view sv) {
-        string_ref ref{strings.size(), sv.size()};
-        strings.append(sv);
-        return ref;
-    }
-
-    std::string_view view(string_ref ref) const noexcept {
-        return std::string_view(strings).substr(ref.offset, ref.size);
-    }
 };
 
 using batch_ptr = foreign_ptr<std::unique_ptr<shard_batch>>;
@@ -672,7 +641,7 @@ private:
     // \p first is false for the rest of a family split across batches.
     family_part& start_part(shard_batch& batch, const sstring& name, const mi::metric_family_info* info, bool first) {
         auto& part = batch.parts.emplace_back();
-        part.name = batch.add_string(name);
+        part.name = name;
         part.text_begin = part.text_end = batch.text.size();
         if (!info) {
             return part;
@@ -682,7 +651,7 @@ private:
         _prefixed_name += std::string_view(name);
         part.type = info->type;
         if (first && _args.show_help) {
-            part.help = batch.add_string(info->d.str());
+            part.help = info->d.str();
         }
         if (_args.enable_aggregation && !info->aggregate_labels.empty()) {
             part.aggregated = true;
@@ -692,18 +661,14 @@ private:
     }
 
     void move_aggregates(shard_batch& batch, family_part& part) {
+        // The map is cleared below, so its entries can be moved from.
         for (auto& [key, value] : _agg) {
-            auto& entry = batch.aggregates.emplace_back(agg_entry{
-                .key = batch.add_string(key.key),
+            batch.aggregates.emplace_back(agg_entry{
+                .key = std::move(key.key),
                 .hash = key.hash,
-                .labels_begin = batch.labels.size(),
-                .labels_end = batch.labels.size(),
+                .labels = std::move(value.labels),
                 .value = std::move(value.m),
             });
-            for (const auto& [name, label] : value.labels) {
-                batch.labels.emplace_back(batch.add_string(name), batch.add_string(label.value()));
-            }
-            entry.labels_end = batch.labels.size();
         }
         part.agg_end = batch.aggregates.size();
         // clear() keeps the buckets and zeroes them, which would make every
@@ -893,7 +858,7 @@ struct shard_source {
     }
 
     std::string_view head_name() const noexcept {
-        return batch->view(head().name);
+        return head().name;
     }
 
     // The batch after `batch`, requested as soon as `batch` arrived, so the
@@ -958,7 +923,6 @@ class families_writer {
         }
     };
     struct output_aggregate {
-        const shard_batch* batch;
         const agg_entry* entry;
         // Set once a second partial sum of the key is added.
         std::optional<mi::metric_value> sum;
@@ -969,9 +933,10 @@ class families_writer {
     };
     // The aggregated series of the family being written, in the order the
     // old single map produced them: first seen first.
-    std::vector<output_aggregate> _aggregates;
-    ankerl::unordered_dense::map<agg_key, size_t, agg_key_hash> _aggregate_index;
-    std::vector<flat_label> _labels;
+    // A deque: a family can aggregate to as many series as it has on all
+    // shards, and clear() keeps a block for the next family.
+    std::deque<output_aggregate> _aggregates;
+    chunked_hash_map<agg_key, size_t, agg_key_hash> _aggregate_index;
     // Protobuf: batches whose parts are written once their family is done.
     std::vector<batch_ptr> _retained;
 
@@ -1046,13 +1011,13 @@ private:
             if (first) {
                 // One part's keys are unique: no need to index them unless
                 // another part follows.
-                _aggregates.push_back(output_aggregate{&batch, &entry, std::nullopt});
+                _aggregates.push_back(output_aggregate{&entry, std::nullopt});
                 continue;
             }
             auto [it, inserted] = _aggregate_index.try_emplace(
-                agg_key{batch.view(entry.key), entry.hash}, _aggregates.size());
+                agg_key{entry.key, entry.hash}, _aggregates.size());
             if (inserted) {
-                _aggregates.push_back(output_aggregate{&batch, &entry, std::nullopt});
+                _aggregates.push_back(output_aggregate{&entry, std::nullopt});
                 continue;
             }
             auto& out = _aggregates[it->second];
@@ -1066,17 +1031,8 @@ private:
     void index_aggregates() {
         for (size_t i = 0; i < _aggregates.size(); ++i) {
             const auto& out = _aggregates[i];
-            _aggregate_index.try_emplace(agg_key{out.batch->view(out.entry->key), out.entry->hash}, i);
+            _aggregate_index.try_emplace(agg_key{out.entry->key, out.entry->hash}, i);
         }
-    }
-
-    std::span<const flat_label> labels_of(const output_aggregate& out) {
-        _labels.clear();
-        for (auto i = out.entry->labels_begin; i < out.entry->labels_end; ++i) {
-            const auto& [name, value] = out.batch->labels[i];
-            _labels.push_back(flat_label{out.batch->view(name), out.batch->view(value)});
-        }
-        return _labels;
     }
 
     void reset_aggregates() {
@@ -1135,7 +1091,7 @@ private:
                 }
                 if (part.has_series && !header_written && !_args.use_protobuf_format) {
                     if (meta) {
-                        write_header(meta_src->batch->view(meta->help), meta->type);
+                        write_header(meta->help, meta->type);
                     } else {
                         write_header(meta_copy->help, meta_copy->type);
                     }
@@ -1167,7 +1123,7 @@ private:
                 }
                 // The rest of the family is in the shard's next batch.
                 if (meta_src == &src) {
-                    meta_copy = family_meta{sstring(src.batch->view(meta->help)), meta->type};
+                    meta_copy = family_meta{meta->help, meta->type};
                     meta = nullptr;
                     meta_src = nullptr;
                 }
@@ -1187,7 +1143,7 @@ private:
         } else {
             for (const auto& out : _aggregates) {
                 const auto& value = out.value();
-                const auto labels = labels_of(out);
+                const auto& labels = out.entry->labels;
                 _buf.clear();
                 // Labels are already filtered (aggregated labels removed)
                 if (value.type() == mi::data_type::HISTOGRAM) {
@@ -1211,7 +1167,7 @@ private:
             std::optional<pm::MetricType> type) {
         pm::MetricFamily tail;
         for (const auto& out : _aggregates) {
-            fill_metric(tail, out.value(), labels_of(out), _ctx);
+            fill_metric(tail, out.value(), out.entry->labels, _ctx);
         }
         if (tail.metric_size() > 0) {
             type = tail.type();
