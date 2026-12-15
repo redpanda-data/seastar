@@ -29,10 +29,23 @@ namespace seastar {
 
 namespace testing {
 
+#if defined(BOOST_TEST_DYN_LINK) || defined(BOOST_TEST_ALTERNATIVE_INIT_API)
 static bool init_unit_test_suite() {
     auto&& ts = boost::unit_test::framework::master_test_suite();
     return global_test_runner().start(ts.argc, ts.argv);
 }
+#else
+// The init function of the static Boost.Test library returns a test suite
+// to add, or throws to fail the setup.
+static boost::unit_test::test_suite* init_unit_test_suite(int, char**) {
+    auto&& ts = boost::unit_test::framework::master_test_suite();
+    if (!global_test_runner().start(ts.argc, ts.argv)) {
+        throw boost::unit_test::framework::setup_error(
+            "seastar test runner failed to start");
+    }
+    return nullptr;
+}
+#endif
 
 static void dummy_handler(int) {
     // This handler should have been replaced.
